@@ -1,0 +1,105 @@
+# Builds the real vpn-ui binary (vpn-ui-amd64) WITH the Psiphon outbound patch,
+# the same file a vpn-ui release ships, so you can install it from the panel:
+#   Panel > Overview > Manual Update > "Update from URL" (or "Update from file").
+#
+# Put these two files in a NEW, PUBLIC GitHub repository of yours:
+#   psiphon-outbound.patch                (repo root)
+#   .github/workflows/build-psiphon.yml   (this file)
+# Then: Actions tab > "Build vpn-ui with Psiphon" > Run workflow.
+# The finished binary appears under that repo's Releases, and the direct link is
+# printed in the run summary.
+
+name: Build vpn-ui with Psiphon
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Upstream vpn-ui tag or branch to build (use the version your panel runs)"
+        required: true
+        default: "v1.9.4"
+
+permissions:
+  contents: write   # lets the job publish the finished binary as a Release of THIS repo
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240   # the full build also compiles the VPN daemon bundle in Docker
+    steps:
+      - name: Free disk space (the build is large)
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          df -h /
+
+      - name: Get the patch from this repository
+        uses: actions/checkout@v4
+        with:
+          path: patchrepo
+          sparse-checkout: psiphon-outbound.patch
+          sparse-checkout-cone-mode: false
+
+      - name: Get upstream vpn-ui (with its submodules)
+        uses: actions/checkout@v4
+        with:
+          repository: Sir-MmD/vpn-ui
+          ref: ${{ inputs.ref }}
+          submodules: recursive
+          path: src
+
+      - name: Set up Go (version taken from upstream go.mod)
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: src/go.mod
+          cache-dependency-path: src/go.sum
+
+      - name: Apply the Psiphon patch
+        working-directory: src
+        run: |
+          test -s ../patchrepo/psiphon-outbound.patch || { echo "psiphon-outbound.patch is missing from the repo root"; exit 1; }
+          git apply --check ../patchrepo/psiphon-outbound.patch || { echo "The patch does not apply to ${{ inputs.ref }}. It was made for v1.9.4."; exit 1; }
+          git apply ../patchrepo/psiphon-outbound.patch
+          git status --short | grep -v 'web/translation/' || true
+
+      # The VPN daemon bundle is the slowest step and the patch does not touch it,
+      # so keep it between runs.
+      - name: Cache VPN daemon bundle
+        uses: actions/cache@v4
+        with:
+          path: src/backend/bin
+          key: vpnui-bundle-${{ hashFiles('src/build/backend/**') }}
+
+      - name: Build (full build, same as a release)
+        working-directory: src
+        run: ./build.sh --no-color
+
+      - name: Check the result
+        working-directory: src/build/out
+        run: |
+          ls -lh vpn-ui-amd64
+          size=$(stat -c %s vpn-ui-amd64)
+          [ "$size" -gt 100000000 ] || { echo "binary is suspiciously small ($size bytes)"; exit 1; }
+          file vpn-ui-amd64 | grep -q "ELF 64-bit" || { echo "not an ELF binary"; exit 1; }
+          grep -q -a "psiphon-vpnui" vpn-ui-amd64 || { echo "Psiphon patch is not inside the binary"; exit 1; }
+          sha256sum vpn-ui-amd64 | tee vpn-ui-amd64.sha256
+
+      - name: Publish as a Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF: ${{ inputs.ref }}
+        run: |
+          TAG="psiphon-${REF//\//-}-r${{ github.run_number }}"
+          gh release create "$TAG" \
+            src/build/out/vpn-ui-amd64 src/build/out/vpn-ui-amd64.sha256 \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "vpn-ui ${REF} + Psiphon outbound" \
+            --notes "Unofficial build: upstream vpn-ui ${REF} plus the Psiphon outbound patch. Install from the panel via Manual Update." \
+            --prerelease
+          URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/vpn-ui-amd64"
+          {
+            echo "### Done"
+            echo "Direct link for the panel (Manual Update > Update from URL):"
+            echo
+            echo "\`$URL\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "$URL"
