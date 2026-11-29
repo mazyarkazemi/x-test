@@ -1,0 +1,2523 @@
+diff --git a/web/controller/xray_setting.go b/web/controller/xray_setting.go
+index 4c6cb55..bfd43f5 100644
+--- a/web/controller/xray_setting.go
++++ b/web/controller/xray_setting.go
+@@ -43,6 +43,7 @@ func (a *XraySettingController) initRouter(g *gin.RouterGroup) {
+ 	g.POST("/", a.getXraySetting)
+ 	g.POST("/warp/:action", a.warp)
+ 	g.POST("/warpsocks/:action", a.warpsocks)
++	g.POST("/psiphon/:action", a.psiphon)
+ 	g.POST("/sshoutbound/:action", a.sshoutbound)
+ 	g.POST("/vpnoutbound/:action", a.vpnoutbound)
+ 	g.POST("/nord/:action", a.nord)
+@@ -174,6 +175,53 @@ func (a *XraySettingController) warpsocks(c *gin.Context) {
+ 	}
+ }
+ 
++// psiphon drives the Psiphon SOCKS5 outbounds (psiphon-tunnel-core run as one
++// systemd instance per egress region). install/uninstall start a non-blocking
++// background run and return its initial state; the modal then polls "state" (~1s)
++// for the live log. install needs the operator's Psiphon config JSON
++// (PropagationChannelId and SponsorId are issued by Psiphon Inc.); it may be
++// omitted on a reinstall to reuse the saved one. "add"/"remove" manage region
++// instances, "test"/"tests" run and read per-region connection tests, and
++// "status", "service" (start/stop/restart) and "logs" back the modal's rows.
++func (a *XraySettingController) psiphon(c *gin.Context) {
++	action := c.Param("action")
++	switch action {
++	case "install":
++		_, err := service.StartPsiphon("install", 0, "", c.PostForm("config"))
++		if err != nil {
++			jsonObj(c, nil, err)
++			return
++		}
++		jsonObj(c, service.PsiphonState(), nil)
++	case "uninstall":
++		_, err := service.StartPsiphon("uninstall", 0, "", "")
++		if err != nil {
++			jsonObj(c, nil, err)
++			return
++		}
++		jsonObj(c, service.PsiphonState(), nil)
++	case "status":
++		jsonObj(c, service.PsiphonGetStatus(), nil)
++	case "add":
++		list, err := service.AddPsiphonRegions(c.PostForm("regions"))
++		jsonObj(c, list, err)
++	case "remove":
++		jsonObj(c, nil, service.RemovePsiphonInstance(c.PostForm("name")))
++	case "service":
++		jsonObj(c, nil, service.PsiphonService(c.PostForm("name"), c.PostForm("do")))
++	case "logs":
++		jsonObj(c, service.PsiphonLogs(c.PostForm("name")), nil)
++	case "test":
++		jsonObj(c, nil, service.StartPsiphonTests(c.PostForm("from"), c.PostForm("regions")))
++	case "tests":
++		jsonObj(c, service.PsiphonTestResults(), nil)
++	case "installed":
++		jsonObj(c, gin.H{"installed": service.PsiphonInstalled()}, nil)
++	default: // "state"
++		jsonObj(c, service.PsiphonState(), nil)
++	}
++}
++
+ // sshoutbound drives operator-configured SSH egress tunnels (list/save/delete/status).
+ // Each tunnel is backed by a synthesized tagged `socks` outbound the operator adds to the
+ // template, so it is reverse/routing-selectable purely by that tag. Form-urlencoded, per
+diff --git a/web/html/modals/psiphon_modal.html b/web/html/modals/psiphon_modal.html
+new file mode 100644
+index 0000000..b5098bf
+--- /dev/null
++++ b/web/html/modals/psiphon_modal.html
+@@ -0,0 +1,423 @@
++{{define "modals/psiphonModal"}}
++<a-modal id="psiphon-modal" v-model="psiphonModal.visible"
++         title='{{ i18n "pages.xray.outbound.psiphonTitle" }}'
++         :closable="true" :mask-closable="!psiphonModal.installing"
++         :width="680" :class="themeSwitcher.currentTheme">
++    <template slot="footer">
++        <div class="ps-footer">
++            <a-button v-if="psiphonModal.installed" type="link" icon="setting"
++                @click="psiphonModal.showSettings = !psiphonModal.showSettings">
++                {{ i18n "pages.xray.outbound.psiphonSettings" }}
++            </a-button>
++            <span v-else></span>
++            <a-space>
++                <a-button @click="psiphonModal.hide()" :disabled="psiphonModal.installing">
++                    {{ i18n "close" }}
++                </a-button>
++                <a-button type="primary" icon="plus" :loading="psiphonModal.adding"
++                    :disabled="!psiphonModal.installed || psiphonModal.installing || psiphonModal.selected.length === 0"
++                    @click="addSelected">
++                    {{ i18n "pages.xray.outbound.psiphonAddSelected" }}
++                </a-button>
++            </a-space>
++        </div>
++    </template>
++    <a-form layout="vertical">
++        <a-alert type="info" :show-icon="true" :style="{ marginBottom: '14px' }"
++            message='{{ i18n "pages.xray.outbound.psiphonHint" }}'></a-alert>
++
++        <!-- setup / settings: shown until installed, or on demand afterwards -->
++        <div v-if="!psiphonModal.installed || psiphonModal.showSettings" class="ps-box">
++            <a-alert v-if="!psiphonModal.installed" type="warning" :show-icon="true" :style="{ marginBottom: '10px' }"
++                message='{{ i18n "pages.xray.outbound.psiphonSetupFirst" }}'></a-alert>
++            <a-alert v-if="psiphonModal.legacy" type="info" :show-icon="true" :style="{ marginBottom: '10px' }"
++                message='{{ i18n "pages.xray.outbound.psiphonLegacy" }}'></a-alert>
++            <a-form-item label='{{ i18n "pages.xray.outbound.psiphonConfig" }}'
++                :extra='psiphonModal.hasConfig ? `{{ i18n "pages.xray.outbound.psiphonConfigKeep" }}` : `{{ i18n "pages.xray.outbound.psiphonConfigHint" }}`'>
++                <a-textarea v-model="psiphonModal.config" :rows="5"
++                    :disabled="psiphonModal.installing" spellcheck="false"
++                    placeholder='{"PropagationChannelId": "...", "SponsorId": "...", "RemoteServerListUrl": "...", "RemoteServerListSignaturePublicKey": "..."}'
++                    :style="{ fontFamily: 'monospace', fontSize: '12px' }"></a-textarea>
++            </a-form-item>
++            <a-space :style="{ display: 'flex', flexWrap: 'wrap', rowGap: '8px' }">
++                <a-button type="primary" icon="cloud-download"
++                    :loading="psiphonModal.installing && psiphonModal.action === 'install'"
++                    :disabled="psiphonModal.installing" @click="runPsiphon('install')">
++                    [[ psiphonModal.installed ? '{{ i18n "pages.xray.outbound.psiphonReinstall" }}' : '{{ i18n "pages.xray.outbound.psiphonInstall" }}' ]]
++                </a-button>
++                <a-button v-if="psiphonModal.installed || psiphonModal.legacy" type="danger" icon="delete"
++                    :loading="psiphonModal.installing && psiphonModal.action === 'uninstall'"
++                    :disabled="psiphonModal.installing" @click="runPsiphon('uninstall')">
++                    {{ i18n "pages.xray.outbound.psiphonUninstall" }}
++                </a-button>
++            </a-space>
++        </div>
++
++        <div v-if="psiphonModal.log" class="term" :style="{ marginBottom: '14px' }">
++            <div class="term-bar">
++                <a-icon type="code" class="term-bar-icon"></a-icon>
++                <span class="term-bar-title">psiphon</span>
++                <a-icon v-if="psiphonModal.installing" type="loading" class="term-bar-icon"></a-icon>
++                <a-icon v-else type="close" class="term-bar-icon" :style="{ cursor: 'pointer', marginLeft: 'auto' }"
++                    @click="psiphonModal.log = ''"></a-icon>
++            </div>
++            <div class="term-body" ref="psiphonLog" :style="{ maxHeight: '200px' }">
++                <div class="term-line" v-for="(l, i) in psiphonModal.log.split('\n')" :key="i">
++                    <span class="term-name">[[ l || ' ' ]]</span>
++                </div>
++            </div>
++        </div>
++
++        <a-alert v-if="psiphonModal.done" type="success" :show-icon="true" :style="{ marginBottom: '14px' }"
++            message='{{ i18n "pages.xray.outbound.psiphonAdded" }}'></a-alert>
++        <a-alert v-if="missingOutbounds.length > 0" type="warning" :show-icon="true" :style="{ marginBottom: '14px' }">
++            <template slot="message">
++                {{ i18n "pages.xray.outbound.psiphonMissing" }}
++                <a-button size="small" type="primary" :style="{ marginLeft: '8px' }" @click="addMissing">
++                    {{ i18n "pages.xray.outbound.psiphonAddOutbound" }}
++                </a-button>
++            </template>
++        </a-alert>
++
++        <a-form-item label='{{ i18n "pages.xray.outbound.psiphonTestFrom" }}'
++            extra='{{ i18n "pages.xray.outbound.psiphonTestFromHelp" }}'>
++            <a-select v-model="psiphonModal.from" :dropdown-class-name="themeSwitcher.currentTheme">
++                <a-select-option value="main">{{ i18n "pages.xray.outbound.psiphonMainServer" }}</a-select-option>
++            </a-select>
++        </a-form-item>
++
++        <div class="ps-head">
++            <span class="ps-title">{{ i18n "pages.xray.outbound.psiphonRegions" }}</span>
++            <a-button icon="caret-right" :disabled="!psiphonModal.installed || rows.length === 0"
++                @click="runTests(rows.map(r => r.key))">
++                {{ i18n "pages.xray.outbound.psiphonTestAll" }}
++            </a-button>
++        </div>
++
++        <a-form-item label='{{ i18n "pages.xray.outbound.psiphonSearch" }}'>
++            <a-input v-model="psiphonModal.search" allow-clear></a-input>
++        </a-form-item>
++
++        <div class="ps-list">
++            <div v-if="rows.length === 0" class="ps-empty">{{ i18n "pages.xray.outbound.psiphonNoMatch" }}</div>
++            <div class="ps-row" v-for="r in rows" :key="r.key">
++                <a-checkbox :checked="isAdded(r.key) || psiphonModal.selected.includes(r.key)"
++                    :disabled="isAdded(r.key) || !psiphonModal.installed || psiphonModal.adding"
++                    @change="toggle(r.key)">
++                    <span class="ps-name">[[ r.name ]]</span>
++                    <span v-if="r.code" class="ps-code">[[ r.code ]]</span>
++                </a-checkbox>
++                <a-space size="small" :style="{ flexShrink: 0 }">
++                    <a-tag v-if="isAdded(r.key)" :color="instColor(inst(r.key))" :style="{ marginRight: 0 }">
++                        {{ i18n "pages.xray.outbound.psiphonAddedTag" }} :[[ inst(r.key).port ]]
++                    </a-tag>
++                    <template v-if="test(r.key)">
++                        <a-tag v-if="test(r.key).state === 'ok'" color="green" :style="{ marginRight: 0 }">
++                            [[ test(r.key).ms ]] ms<span v-if="test(r.key).exit"> &middot; [[ test(r.key).exit ]]</span>
++                        </a-tag>
++                        <a-tooltip v-else-if="test(r.key).state === 'fail'" :title="test(r.key).error">
++                            <a-tag color="red" :style="{ marginRight: 0 }">{{ i18n "pages.xray.outbound.psiphonFailed" }}</a-tag>
++                        </a-tooltip>
++                        <a-tag v-else-if="test(r.key).state === 'testing'" color="blue" :style="{ marginRight: 0 }">
++                            {{ i18n "pages.xray.outbound.psiphonTesting" }}
++                        </a-tag>
++                        <a-tag v-else :style="{ marginRight: 0 }">{{ i18n "pages.xray.outbound.psiphonQueued" }}</a-tag>
++                    </template>
++                    <a-button size="small" icon="thunderbolt" :loading="isTesting(r.key)"
++                        :disabled="!psiphonModal.installed" @click="runTests([r.key])">
++                        {{ i18n "pages.xray.outbound.psiphonTest" }}
++                    </a-button>
++                    <template v-if="isAdded(r.key)">
++                        <a-button size="small" icon="reload" @click="serviceDo(r.key, 'restart')"></a-button>
++                        <a-button size="small" icon="file-text" @click="showLogs(r.key)"></a-button>
++                        <a-popconfirm title='{{ i18n "pages.xray.outbound.psiphonRemoveConfirm" }}'
++                            @confirm="removeRegion(r.key)">
++                            <a-button size="small" type="danger" icon="delete"></a-button>
++                        </a-popconfirm>
++                    </template>
++                </a-space>
++            </div>
++        </div>
++    </a-form>
++</a-modal>
++<style>
++    .ps-footer { display: flex; align-items: center; justify-content: space-between; }
++    .ps-box { padding: 12px 14px; margin-bottom: 14px; border: 1px solid rgba(128, 128, 128, .28); border-radius: 10px; }
++    .ps-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; }
++    .ps-title { font-weight: 600; }
++    .ps-list { max-height: 44vh; overflow-y: auto; padding-right: 4px; }
++    .ps-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 14px; margin-bottom: 8px; border: 1px solid rgba(128, 128, 128, .28); border-radius: 10px; }
++    .ps-name { font-weight: 600; }
++    .ps-code { margin-left: 8px; font-size: 12px; opacity: .55; letter-spacing: .5px; }
++    .ps-empty { text-align: center; padding: 16px; opacity: .6; }
++</style>
++<script>
++
++    // Regions the Psiphon network commonly offers (ISO 3166-1 alpha-2). Actual
++    // availability depends on Psiphon's current server fleet; use Test to check.
++    // An unavailable region simply never connects.
++    const psiphonRegions = [
++        ['AT', 'Austria'], ['AU', 'Australia'], ['BE', 'Belgium'], ['BG', 'Bulgaria'],
++        ['BR', 'Brazil'], ['CA', 'Canada'], ['CH', 'Switzerland'], ['CZ', 'Czechia'],
++        ['DE', 'Germany'], ['DK', 'Denmark'], ['ES', 'Spain'], ['FI', 'Finland'],
++        ['FR', 'France'], ['GB', 'United Kingdom'], ['HK', 'Hong Kong'], ['HU', 'Hungary'],
++        ['IE', 'Ireland'], ['IN', 'India'], ['IT', 'Italy'], ['JP', 'Japan'],
++        ['NL', 'Netherlands'], ['NO', 'Norway'], ['PL', 'Poland'], ['RO', 'Romania'],
++        ['RS', 'Serbia'], ['SE', 'Sweden'], ['SG', 'Singapore'], ['SK', 'Slovakia'],
++        ['UA', 'Ukraine'], ['US', 'United States'],
++    ];
++
++    const psiphonSleep = (ms) => new Promise(r => setTimeout(r, ms));
++
++    const psiphonModal = {
++        visible: false,
++        installed: false,
++        legacy: false,
++        hasConfig: false,
++        installing: false,
++        adding: false,
++        action: '',
++        done: false,
++        log: '',
++        config: '',
++        showSettings: false,
++        from: 'main',
++        search: '',
++        selected: [],
++        instances: [],
++        tests: {},
++        polling: false,
++        timer: null,
++        async show() {
++            this.done = false;
++            this.log = '';
++            this.config = '';
++            this.installing = false;
++            this.adding = false;
++            this.showSettings = false;
++            this.search = '';
++            this.selected = [];
++            this.visible = true;
++            await this.refresh();
++            clearInterval(this.timer);
++            this.timer = setInterval(() => { if (this.visible && !this.installing) this.refresh(); }, 5000);
++            psiphonPollTests();
++        },
++        hide() {
++            this.visible = false;
++            this.config = '';   // never keep the operator's config around in the page
++            clearInterval(this.timer);
++            this.timer = null;
++        },
++        async refresh() {
++            const msg = await HttpUtil.post('/panel/xray/psiphon/status');
++            if (!msg || !msg.success || !msg.obj) return;
++            this.installed = !!msg.obj.installed;
++            this.legacy = !!msg.obj.legacy;
++            this.hasConfig = !!msg.obj.hasConfig;
++            this.instances = Array.isArray(msg.obj.instances) ? msg.obj.instances : [];
++        },
++    };
++
++    // Poll the background test results until nothing is queued/running any more.
++    async function psiphonPollTests() {
++        if (psiphonModal.polling) return;
++        psiphonModal.polling = true;
++        try {
++            for (let i = 0; i < 1800; i++) {
++                const m = await HttpUtil.post('/panel/xray/psiphon/tests');
++                const list = (m && m.success && Array.isArray(m.obj)) ? m.obj : [];
++                const map = {};
++                list.forEach(r => { map[r.key] = r; });
++                psiphonModal.tests = map;
++                const busy = list.some(r => r.state === 'queued' || r.state === 'testing');
++                if (!busy || !psiphonModal.visible) break;
++                await psiphonSleep(1000);
++            }
++        } finally {
++            psiphonModal.polling = false;
++        }
++    }
++
++    new Vue({
++        delimiters: ['[[', ']]'],
++        el: '#psiphon-modal',
++        data: {
++            psiphonModal: psiphonModal,
++        },
++        computed: {
++            // "Automatic" first, then countries A-Z by name, filtered by the search box.
++            rows() {
++                const q = (psiphonModal.search || '').trim().toLowerCase();
++                const all = [{ key: 'auto', code: '', name: '{{ i18n "pages.xray.outbound.psiphonAuto" }}' }]
++                    .concat(psiphonRegions
++                        .map(r => ({ key: r[0].toLowerCase(), code: r[0], name: r[1] }))
++                        .sort((a, b) => a.name.localeCompare(b.name)));
++                if (!q) return all;
++                return all.filter(r => r.name.toLowerCase().includes(q) || r.code.toLowerCase().includes(q));
++            },
++            // Added regions that have no matching outbound in the Xray config.
++            missingOutbounds() {
++                if (!psiphonModal.installed) return [];
++                if (typeof app === 'undefined' || !app.templateSettings ||
++                    !Array.isArray(app.templateSettings.outbounds)) return [];
++                const tags = app.templateSettings.outbounds.map(o => o && o.tag);
++                return psiphonModal.instances.filter(i => tags.indexOf(i.tag) < 0);
++            },
++        },
++        methods: {
++            inst(key) {
++                return psiphonModal.instances.find(i => i.name === key) || null;
++            },
++            isAdded(key) {
++                return !!this.inst(key);
++            },
++            instColor(i) {
++                if (!i) return 'default';
++                if (i.active && i.listening) return 'green';
++                if (i.active) return 'orange';
++                return 'red';
++            },
++            test(key) {
++                return psiphonModal.tests[key] || null;
++            },
++            isTesting(key) {
++                const t = this.test(key);
++                return !!t && (t.state === 'queued' || t.state === 'testing');
++            },
++            toggle(key) {
++                const i = psiphonModal.selected.indexOf(key);
++                if (i >= 0) psiphonModal.selected.splice(i, 1);
++                else psiphonModal.selected.push(key);
++            },
++            scrollLog() {
++                this.$nextTick(() => {
++                    const el = this.$refs.psiphonLog;
++                    if (el) el.scrollTop = el.scrollHeight;
++                });
++            },
++            async runTests(keys) {
++                if (!keys || keys.length === 0) return;
++                const msg = await HttpUtil.post('/panel/xray/psiphon/test',
++                    { from: psiphonModal.from, regions: keys.join(',') });
++                if (!msg || !msg.success) return;
++                psiphonPollTests();
++            },
++            async addSelected() {
++                if (psiphonModal.selected.length === 0) return;
++                psiphonModal.adding = true;
++                psiphonModal.done = false;
++                try {
++                    const msg = await HttpUtil.post('/panel/xray/psiphon/add',
++                        { regions: psiphonModal.selected.join(',') });
++                    if (msg && msg.success && Array.isArray(msg.obj)) {
++                        msg.obj.forEach(i => this.upsertOutbound(i));
++                        psiphonModal.selected = [];
++                        psiphonModal.done = true;
++                        await psiphonModal.refresh();
++                    }
++                } finally {
++                    psiphonModal.adding = false;
++                }
++            },
++            addMissing() {
++                this.missingOutbounds.forEach(i => this.upsertOutbound(i));
++                psiphonModal.done = true;
++            },
++            async removeRegion(key) {
++                const msg = await HttpUtil.post('/panel/xray/psiphon/remove', { name: key });
++                if (!msg || !msg.success) return;
++                this.dropOutbound('psiphon-' + key);
++                await psiphonModal.refresh();
++            },
++            async serviceDo(key, what) {
++                const msg = await HttpUtil.post('/panel/xray/psiphon/service', { name: key, do: what });
++                if (msg && msg.success) await psiphonModal.refresh();
++            },
++            async showLogs(key) {
++                const msg = await HttpUtil.post('/panel/xray/psiphon/logs', { name: key });
++                psiphonModal.log = (msg && msg.success && msg.obj) ? msg.obj : '(no log)';
++                this.scrollLog();
++            },
++            // Start a background install/uninstall, then poll its live state ~1s
++            // until it finishes (or a safety timeout), like the WARP SOCKS modal.
++            async runPsiphon(action) {
++                psiphonModal.installing = true;
++                psiphonModal.action = action;
++                psiphonModal.done = false;
++                psiphonModal.log = '';
++                const body = action === 'install' ? { config: psiphonModal.config } : {};
++                const startMsg = await HttpUtil.post('/panel/xray/psiphon/' + action, body);
++                if (!startMsg || !startMsg.success) {
++                    // HttpUtil already toasts the server error (e.g. missing SponsorId)
++                    psiphonModal.installing = false;
++                    return;
++                }
++                for (let i = 0; i < 240; i++) {
++                    await psiphonSleep(1000);
++                    const st = await HttpUtil.post('/panel/xray/psiphon/state');
++                    const state = (st && st.obj) ? st.obj : {};
++                    if (typeof state.log === 'string') {
++                        psiphonModal.log = state.log;
++                        this.scrollLog();
++                    }
++                    if (!state.running && state.done) {
++                        psiphonModal.installing = false;
++                        if (state.success) {
++                            if (action === 'uninstall') {
++                                psiphonModal.log = '';
++                                psiphonModal.showSettings = false;
++                                this.dropAllOutbounds();
++                            } else {
++                                psiphonModal.config = '';
++                                psiphonModal.showSettings = false;
++                                // the old single-region service (tag "psiphon") is gone
++                                this.dropOutbound('psiphon');
++                            }
++                        }
++                        await psiphonModal.refresh();
++                        return;
++                    }
++                }
++                psiphonModal.installing = false;
++            },
++            // Route Xray through a region's local Psiphon SOCKS5 proxy, tagged
++            // psiphon-<region> (e.g. psiphon-de). Replaces an existing outbound
++            // with the same tag so a changed port is picked up too.
++            upsertOutbound(inst) {
++                if (typeof app === 'undefined' || !app.templateSettings) return;
++                const outs = app.templateSettings.outbounds;
++                for (let i = outs.length - 1; i >= 0; i--) {
++                    if (outs[i] && outs[i].tag === inst.tag) outs.splice(i, 1);
++                }
++                outs.push({
++                    tag: inst.tag,
++                    protocol: 'socks',
++                    settings: {
++                        servers: [{ address: '127.0.0.1', port: inst.port }],
++                    },
++                });
++                app.outboundSettings = JSON.stringify(outs);
++            },
++            dropOutbound(tag) {
++                if (typeof app === 'undefined' || !app.templateSettings) return;
++                const outs = app.templateSettings.outbounds;
++                for (let i = outs.length - 1; i >= 0; i--) {
++                    if (outs[i] && outs[i].tag === tag) outs.splice(i, 1);
++                }
++                app.outboundSettings = JSON.stringify(outs);
++            },
++            dropAllOutbounds() {
++                if (typeof app === 'undefined' || !app.templateSettings) return;
++                const outs = app.templateSettings.outbounds;
++                for (let i = outs.length - 1; i >= 0; i--) {
++                    const t = outs[i] && outs[i].tag;
++                    if (t === 'psiphon' || (typeof t === 'string' && t.indexOf('psiphon-') === 0)) outs.splice(i, 1);
++                }
++                app.outboundSettings = JSON.stringify(outs);
++            },
++        },
++    });
++
++</script>
++{{end}}
+diff --git a/web/html/settings/xray/basics.html b/web/html/settings/xray/basics.html
+index fddc201..9860f2f 100644
+--- a/web/html/settings/xray/basics.html
++++ b/web/html/settings/xray/basics.html
+@@ -350,6 +350,28 @@
+                 </template>
+             </template>
+         </a-setting-list-item>
++        <a-setting-list-item paddings="small">
++            <template #title>{{ i18n "pages.xray.psiphonRouting" }}</template>
++            <template #control>
++                <template v-if="PsiphonExist">
++                    <a-select mode="tags" :style="{ width: '100%' }"
++                        v-model="psiphonDomains"
++                        :dropdown-class-name="themeSwitcher.currentTheme">
++                        <a-select-option :value="p.value" :label="p.label"
++                            v-for="p in settingsData.ServicesOptions">
++                            <span>[[ p.label ]]</span>
++                        </a-select-option>
++                    </a-select>
++                    <a-button type="link" icon="setting" @click="showPsiphon()">
++                        {{ i18n "pages.xray.outbound.psiphonSettings" }}
++                    </a-button>
++                </template>
++                <template v-else>
++                    <a-button type="primary" icon="global"
++                        @click="showPsiphon()">Psiphon</a-button>
++                </template>
++            </template>
++        </a-setting-list-item>
+     </a-collapse-panel>
+     <a-collapse-panel key="6"
+         header='{{ i18n "pages.settings.resetDefaultConfig"}}'>
+diff --git a/web/html/settings/xray/outbounds.html b/web/html/settings/xray/outbounds.html
+index 5f9c1fe..5ab51bd 100644
+--- a/web/html/settings/xray/outbounds.html
++++ b/web/html/settings/xray/outbounds.html
+@@ -9,6 +9,8 @@
+                 </a-button>
+                 <a-button type="primary" icon="cloud"
+                     @click="showWarp()">WARP</a-button>
++                <a-button type="primary" icon="global"
++                    @click="showPsiphon()">Psiphon</a-button>
+                 <a-button type="primary" icon="api"
+                     @click="showNord()">NordVPN</a-button>
+                 <!-- No SSH or VPN Tunnel button: both are protocols in the Add
+diff --git a/web/html/xray.html b/web/html/xray.html
+index 753614d..e5d49c8 100644
+--- a/web/html/xray.html
++++ b/web/html/xray.html
+@@ -216,6 +216,7 @@
+ {{template "modals/fakednsModal"}}
+ {{template "modals/warpModal"}}
+ {{template "modals/warpSocksModal"}}
++{{template "modals/psiphonModal"}}
+ {{template "modals/nordModal"}}
+ <script>
+   const rulesColumns = [
+@@ -1573,6 +1574,9 @@
+         // Present the two WARP methods (WireGuard vs official warp-cli SOCKS5).
+         warpSocksModal.show();
+       },
++      showPsiphon() {
++        psiphonModal.show();
++      },
+       showNord() {
+         nordModal.show();
+       },
+@@ -1990,6 +1994,22 @@
+           this.templateRuleSetter({ outboundTag: this.nordTag, property: "domain", data: newValue });
+         }
+       },
++      // Psiphon runs one outbound per region, tagged "psiphon-<region>" (or
++      // "psiphon-auto"). The quick routing row targets the first one; the others
++      // stay selectable by tag in the Routing tab.
++      psiphonTag: {
++        get: function () {
++          return this.templateSettings ? (this.templateSettings.outbounds.find((o) => o.tag && o.tag.startsWith("psiphon-")) || { tag: "psiphon" }).tag : "psiphon";
++        }
++      },
++      psiphonDomains: {
++        get: function () {
++          return this.templateRuleGetter({ outboundTag: this.psiphonTag, property: "domain" });
++        },
++        set: function (newValue) {
++          this.templateRuleSetter({ outboundTag: this.psiphonTag, property: "domain", data: newValue });
++        }
++      },
+       torrentSettings: {
+         get: function () {
+           return ArrayUtils.doAllItemsExist(this.settingsData.protocols.bittorrent, this.blockedProtocols);
+@@ -2012,6 +2032,11 @@
+           return this.templateSettings ? this.templateSettings.outbounds.findIndex((o) => o.tag.startsWith("nord-")) >= 0 : false;
+         },
+       },
++      PsiphonExist: {
++        get: function () {
++          return this.templateSettings ? this.templateSettings.outbounds.findIndex((o) => o.tag && o.tag.startsWith("psiphon-")) >= 0 : false;
++        },
++      },
+       enableDNS: {
+         get: function () {
+           return this.templateSettings ? this.templateSettings.dns != null : false;
+diff --git a/web/service/psiphon.go b/web/service/psiphon.go
+new file mode 100644
+index 0000000..59ad316
+--- /dev/null
++++ b/web/service/psiphon.go
+@@ -0,0 +1,863 @@
++package service
++
++import (
++	"bufio"
++	"context"
++	_ "embed"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"io"
++	"net"
++	"net/http"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"regexp"
++	"sort"
++	"strconv"
++	"strings"
++	"sync"
++	"time"
++)
++
++// psiphonScript is the bundled installer for the official psiphon-tunnel-core
++// console client. It downloads the binary and installs a systemd TEMPLATE unit
++// (psiphon-vpnui@<region>.service); one instance runs per selected region.
++//
++//go:embed psiphon.sh
++var psiphonScript []byte
++
++// DefaultPsiphonSocksPort is the first loopback SOCKS5 port handed to a Psiphon
++// region instance; further regions get the next free port. It differs from
++// DefaultSocksPort (WARP) so both outbounds can coexist.
++const DefaultPsiphonSocksPort = 1081
++
++const (
++	psiphonUnit           = "psiphon-vpnui"
++	psiphonBinPath        = "/opt/psiphon/psiphon-tunnel-core"
++	psiphonUnitPath       = "/etc/systemd/system/psiphon-vpnui@.service"
++	psiphonLegacyUnitPath = "/etc/systemd/system/psiphon-vpnui.service"
++	psiphonConfDir        = "/etc/psiphon"
++	psiphonBasePath       = "/etc/psiphon/base.json"
++	psiphonLegacyConfPath = "/etc/psiphon/psiphon.json"
++	psiphonInstDir        = "/etc/psiphon/inst"
++	psiphonDataDir        = "/var/lib/psiphon"
++
++	psiphonProbeURL    = "https://www.cloudflare.com/cdn-cgi/trace"
++	psiphonTestTimeout = 90 * time.Second
++	psiphonMaxRegions  = 64
++)
++
++var psiphonRegionRe = regexp.MustCompile(`^[A-Za-z]{2}$`)
++
++// psiphonInstMu serialises changes to the set of region instances.
++var psiphonInstMu sync.Mutex
++
++// psiphonRun mirrors warpSocksRun: one background install/uninstall at a time,
++// with a live log the modal polls.
++var psiphonRun struct {
++	mu      sync.Mutex
++	running bool
++	done    bool
++	success bool
++	action  string
++	log     string
++}
++
++// PsiphonRunState is a snapshot of the background Psiphon run.
++type PsiphonRunState struct {
++	Running bool   `json:"running"`
++	Done    bool   `json:"done"`
++	Success bool   `json:"success"`
++	Action  string `json:"action"`
++	Log     string `json:"log"`
++}
++
++// BuildPsiphonConfig validates the operator-supplied Psiphon config (a JSON
++// object that MUST carry PropagationChannelId and SponsorId, which only Psiphon
++// Inc. can issue) and forces the fields the panel depends on: the local SOCKS5
++// port, no local HTTP proxy, and the egress region (empty = Psiphon chooses).
++// Everything else the operator provided is passed through untouched.
++func BuildPsiphonConfig(raw string, port int, region string) ([]byte, error) {
++	var cfg map[string]any
++	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
++		return nil, fmt.Errorf("psiphon config is not valid JSON: %w", err)
++	}
++	for _, k := range []string{"PropagationChannelId", "SponsorId"} {
++		if s, ok := cfg[k].(string); !ok || strings.TrimSpace(s) == "" {
++			return nil, fmt.Errorf("psiphon config is missing %s (it is issued by Psiphon Inc.)", k)
++		}
++	}
++	if port <= 0 || port > 65535 {
++		port = DefaultPsiphonSocksPort
++	}
++	cfg["LocalSocksProxyPort"] = port
++	cfg["DisableLocalHTTPProxy"] = true
++	delete(cfg, "LocalHttpProxyPort")
++	// Never bind the proxy to a public interface: it is an unauthenticated
++	// SOCKS5 proxy meant only for the local Xray core.
++	delete(cfg, "ListenInterface")
++	delete(cfg, "AllowDefaultDNSResolverWithBindToDevice")
++
++	region = strings.TrimSpace(region)
++	if region != "" {
++		if !psiphonRegionRe.MatchString(region) {
++			return nil, fmt.Errorf("egress region must be a 2-letter country code (e.g. DE), got %q", region)
++		}
++		cfg["EgressRegion"] = strings.ToUpper(region)
++	} else {
++		delete(cfg, "EgressRegion")
++	}
++	return json.MarshalIndent(cfg, "", "  ")
++}
++
++// psiphonInstName maps a region ("DE", "de", "" or "auto") to the instance name
++// used for its config file, systemd instance and Xray tag suffix.
++func psiphonInstName(region string) (string, error) {
++	r := strings.ToLower(strings.TrimSpace(region))
++	if r == "" || r == "auto" {
++		return "auto", nil
++	}
++	if !psiphonRegionRe.MatchString(r) {
++		return "", fmt.Errorf("invalid region %q (use a 2-letter country code or auto)", region)
++	}
++	return r, nil
++}
++
++// psiphonRegionOfName is the inverse of psiphonInstName: "" for automatic.
++func psiphonRegionOfName(name string) string {
++	if name == "auto" {
++		return ""
++	}
++	return strings.ToUpper(name)
++}
++
++// psiphonParseRegions turns "de,US,auto" into unique instance names.
++func psiphonParseRegions(csv string) ([]string, error) {
++	seen := map[string]bool{}
++	var out []string
++	for _, p := range strings.Split(csv, ",") {
++		if strings.TrimSpace(p) == "" {
++			continue
++		}
++		n, err := psiphonInstName(p)
++		if err != nil {
++			return nil, err
++		}
++		if !seen[n] {
++			seen[n] = true
++			out = append(out, n)
++		}
++	}
++	if len(out) == 0 {
++		return nil, errors.New("no region selected")
++	}
++	if len(out) > psiphonMaxRegions {
++		return nil, fmt.Errorf("too many regions (max %d)", psiphonMaxRegions)
++	}
++	return out, nil
++}
++
++// psiphonBaseRaw returns the operator's saved Psiphon config. A config saved by
++// the older single-region version is still honoured.
++func psiphonBaseRaw() (string, error) {
++	if b, err := os.ReadFile(psiphonBasePath); err == nil {
++		return string(b), nil
++	}
++	if b, err := os.ReadFile(psiphonLegacyConfPath); err == nil {
++		return string(b), nil
++	}
++	return "", errors.New("a Psiphon config (JSON with PropagationChannelId and SponsorId) is required")
++}
++
++// StartPsiphon launches an install or uninstall in the background. The config is
++// validated and saved synchronously so a bad config returns an error immediately
++// instead of failing inside the script. When configJSON is empty on a
++// (re)install, the previously saved config is reused. port and region are
++// ignored (kept only so existing callers compile); regions are managed with
++// AddPsiphonRegions / RemovePsiphonInstance.
++func StartPsiphon(action string, port int, region, configJSON string) (bool, error) {
++	var baseOut []byte
++	switch action {
++	case "install":
++		raw := strings.TrimSpace(configJSON)
++		if raw == "" {
++			saved, err := psiphonBaseRaw()
++			if err != nil {
++				return false, err
++			}
++			raw = saved
++		}
++		out, err := BuildPsiphonConfig(raw, DefaultPsiphonSocksPort, "")
++		if err != nil {
++			return false, err
++		}
++		baseOut = out
++	case "uninstall":
++	default:
++		return false, fmt.Errorf("unknown psiphon action %q", action)
++	}
++
++	psiphonRun.mu.Lock()
++	if psiphonRun.running {
++		psiphonRun.mu.Unlock()
++		return false, nil
++	}
++	psiphonRun.running = true
++	psiphonRun.done = false
++	psiphonRun.success = false
++	psiphonRun.action = action
++	psiphonRun.log = ""
++	psiphonRun.mu.Unlock()
++
++	if action == "install" {
++		if err := psiphonSaveBase(baseOut); err != nil {
++			psiphonRun.mu.Lock()
++			psiphonRun.running = false
++			psiphonRun.mu.Unlock()
++			return false, err
++		}
++	}
++
++	go runPsiphon(action)
++	return true, nil
++}
++
++// psiphonSaveBase stores the base config and refreshes the config of every
++// existing region instance from it (keeping each instance's port and region).
++func psiphonSaveBase(baseOut []byte) error {
++	if err := os.MkdirAll(psiphonConfDir, 0o700); err != nil {
++		return err
++	}
++	if err := os.WriteFile(psiphonBasePath, baseOut, 0o600); err != nil {
++		return err
++	}
++	psiphonInstMu.Lock()
++	defer psiphonInstMu.Unlock()
++	for _, in := range psiphonInstanceFiles() {
++		cfg, err := BuildPsiphonConfig(string(baseOut), in.Port, in.Region)
++		if err != nil {
++			continue
++		}
++		_ = os.WriteFile(filepath.Join(psiphonInstDir, in.Name+".json"), cfg, 0o600)
++	}
++	return nil
++}
++
++func runPsiphon(action string) {
++	success := false
++	defer func() {
++		psiphonRun.mu.Lock()
++		psiphonRun.running = false
++		psiphonRun.done = true
++		psiphonRun.success = success
++		psiphonRun.mu.Unlock()
++		if action == "uninstall" && success {
++			psiphonTests.mu.Lock()
++			psiphonTests.m = map[string]*PsiphonTestResult{}
++			psiphonTests.mu.Unlock()
++		}
++	}()
++
++	flag := "--install"
++	if action == "uninstall" {
++		flag = "--uninstall"
++	}
++	env := append(os.Environ(), "TERM=dumb", "DEBIAN_FRONTEND=noninteractive")
++
++	f, err := os.CreateTemp("", "psiphon-*.sh")
++	if err != nil {
++		appendPsiphonLine("error: " + err.Error())
++		return
++	}
++	defer os.Remove(f.Name())
++	if _, err := f.Write(psiphonScript); err != nil {
++		f.Close()
++		appendPsiphonLine("error: " + err.Error())
++		return
++	}
++	f.Close()
++
++	cmd := exec.Command("bash", f.Name(), flag)
++	cmd.Env = env
++
++	pr, pw := io.Pipe()
++	cmd.Stdout = pw
++	cmd.Stderr = pw
++
++	scanDone := make(chan struct{})
++	go func() {
++		defer close(scanDone)
++		sc := bufio.NewScanner(pr)
++		sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
++		for sc.Scan() {
++			appendPsiphonLine(ansiRe.ReplaceAllString(sc.Text(), ""))
++		}
++	}()
++
++	err = cmd.Run()
++	pw.Close()
++	<-scanDone
++	success = err == nil
++}
++
++func appendPsiphonLine(line string) {
++	psiphonRun.mu.Lock()
++	psiphonRun.log += line + "\n"
++	psiphonRun.mu.Unlock()
++}
++
++// PsiphonState returns a snapshot of the current/most-recent Psiphon run.
++func PsiphonState() PsiphonRunState {
++	psiphonRun.mu.Lock()
++	defer psiphonRun.mu.Unlock()
++	return PsiphonRunState{
++		Running: psiphonRun.running,
++		Done:    psiphonRun.done,
++		Success: psiphonRun.success,
++		Action:  psiphonRun.action,
++		Log:     psiphonRun.log,
++	}
++}
++
++// PsiphonInstalled reports whether any part of Psiphon is present on the box
++// (used by the full uninstaller, so it also covers the legacy single unit).
++func PsiphonInstalled() bool {
++	return isExecutableFile(psiphonBinPath) || fileExists(psiphonUnitPath) ||
++		fileExists(psiphonLegacyUnitPath) || fileExists(psiphonBasePath)
++}
++
++// psiphonReady reports whether the multi-region installation is complete.
++func psiphonReady() bool {
++	return isExecutableFile(psiphonBinPath) && fileExists(psiphonUnitPath)
++}
++
++// PsiphonInstance is one running (or stopped) region instance.
++type PsiphonInstance struct {
++	Name      string `json:"name"`   // "auto" or lower-case country code
++	Tag       string `json:"tag"`    // Xray outbound tag, e.g. psiphon-de
++	Region    string `json:"region"` // upper-case country code, "" = automatic
++	Port      int    `json:"port"`
++	Active    bool   `json:"active"`
++	Listening bool   `json:"listening"`
++}
++
++// PsiphonStatus is the live state shown in the modal.
++type PsiphonStatus struct {
++	Installed bool              `json:"installed"`
++	Legacy    bool              `json:"legacy"`
++	HasConfig bool              `json:"hasConfig"`
++	Instances []PsiphonInstance `json:"instances"`
++}
++
++// psiphonInstanceFiles lists the saved region instances from disk (no systemd
++// queries), sorted by name.
++func psiphonInstanceFiles() []PsiphonInstance {
++	out := []PsiphonInstance{}
++	ents, err := os.ReadDir(psiphonInstDir)
++	if err != nil {
++		return out
++	}
++	for _, e := range ents {
++		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
++			continue
++		}
++		name := strings.TrimSuffix(e.Name(), ".json")
++		if n, err := psiphonInstName(name); err != nil || n != name {
++			continue
++		}
++		in := PsiphonInstance{
++			Name:   name,
++			Tag:    "psiphon-" + name,
++			Region: psiphonRegionOfName(name),
++			Port:   DefaultPsiphonSocksPort,
++		}
++		if b, err := os.ReadFile(filepath.Join(psiphonInstDir, e.Name())); err == nil {
++			var cfg map[string]any
++			if json.Unmarshal(b, &cfg) == nil {
++				if p, ok := cfg["LocalSocksProxyPort"].(float64); ok && p > 0 && p <= 65535 {
++					in.Port = int(p)
++				}
++			}
++		}
++		out = append(out, in)
++	}
++	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
++	return out
++}
++
++// psiphonInstances is psiphonInstanceFiles plus live systemd/port state.
++func psiphonInstances() []PsiphonInstance {
++	list := psiphonInstanceFiles()
++	for i := range list {
++		list[i].Active = exec.Command("systemctl", "is-active", "--quiet", psiphonUnit+"@"+list[i].Name).Run() == nil
++		conn, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(list[i].Port)), 300*time.Millisecond)
++		if err == nil {
++			conn.Close()
++			list[i].Listening = true
++		}
++	}
++	return list
++}
++
++// PsiphonGetStatus reports installation state and every added region instance.
++func PsiphonGetStatus() PsiphonStatus {
++	st := PsiphonStatus{
++		Installed: psiphonReady(),
++		Legacy:    fileExists(psiphonLegacyUnitPath),
++		HasConfig: fileExists(psiphonBasePath) || fileExists(psiphonLegacyConfPath),
++		Instances: []PsiphonInstance{},
++	}
++	if st.Installed {
++		st.Instances = psiphonInstances()
++	}
++	return st
++}
++
++// psiphonNextPort returns the first free loopback port from the default that is
++// not used by another instance.
++func psiphonNextPort(used map[int]bool) (int, error) {
++	for p := DefaultPsiphonSocksPort; p < 65535; p++ {
++		if used[p] {
++			continue
++		}
++		ln, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(p)))
++		if err != nil {
++			continue
++		}
++		ln.Close()
++		return p, nil
++	}
++	return 0, errors.New("no free local port for Psiphon")
++}
++
++// AddPsiphonRegions creates (or reuses) one instance per region in the
++// comma-separated list, enables and starts each, and returns them with their
++// local SOCKS ports so the panel can add matching Xray outbounds.
++func AddPsiphonRegions(csv string) ([]PsiphonInstance, error) {
++	names, err := psiphonParseRegions(csv)
++	if err != nil {
++		return nil, err
++	}
++	if !psiphonReady() {
++		return nil, errors.New("psiphon is not installed (install or reinstall it first)")
++	}
++	raw, err := psiphonBaseRaw()
++	if err != nil {
++		return nil, err
++	}
++
++	psiphonInstMu.Lock()
++	defer psiphonInstMu.Unlock()
++
++	if err := os.MkdirAll(psiphonInstDir, 0o700); err != nil {
++		return nil, err
++	}
++	if err := os.MkdirAll(psiphonDataDir, 0o700); err != nil {
++		return nil, err
++	}
++	used := map[int]bool{}
++	have := map[string]bool{}
++	for _, in := range psiphonInstanceFiles() {
++		used[in.Port] = true
++		have[in.Name] = true
++	}
++	for _, name := range names {
++		if !have[name] {
++			port, err := psiphonNextPort(used)
++			if err != nil {
++				return nil, err
++			}
++			used[port] = true
++			cfg, err := BuildPsiphonConfig(raw, port, psiphonRegionOfName(name))
++			if err != nil {
++				return nil, err
++			}
++			if err := os.WriteFile(filepath.Join(psiphonInstDir, name+".json"), cfg, 0o600); err != nil {
++				return nil, err
++			}
++		}
++		if err := os.MkdirAll(filepath.Join(psiphonDataDir, name), 0o700); err != nil {
++			return nil, err
++		}
++		out, err := exec.Command("systemctl", "enable", "--now", psiphonUnit+"@"+name).CombinedOutput()
++		if err != nil {
++			return nil, fmt.Errorf("systemctl enable --now: %v: %s", err, strings.TrimSpace(string(out)))
++		}
++	}
++
++	want := map[string]bool{}
++	for _, n := range names {
++		want[n] = true
++	}
++	res := []PsiphonInstance{}
++	for _, in := range psiphonInstances() {
++		if want[in.Name] {
++			res = append(res, in)
++		}
++	}
++	return res, nil
++}
++
++// psiphonCheckName validates an explicit instance name from the panel.
++func psiphonCheckName(name string) (string, error) {
++	if strings.TrimSpace(name) == "" {
++		return "", errors.New("region is required")
++	}
++	return psiphonInstName(name)
++}
++
++// RemovePsiphonInstance stops a region instance and deletes its config and data.
++func RemovePsiphonInstance(name string) error {
++	n, err := psiphonCheckName(name)
++	if err != nil {
++		return err
++	}
++	psiphonInstMu.Lock()
++	defer psiphonInstMu.Unlock()
++	_ = exec.Command("systemctl", "disable", "--now", psiphonUnit+"@"+n).Run()
++	_ = os.Remove(filepath.Join(psiphonInstDir, n+".json"))
++	_ = os.RemoveAll(filepath.Join(psiphonDataDir, n))
++	return nil
++}
++
++// PsiphonService starts, stops or restarts one region instance.
++func PsiphonService(name, do string) error {
++	switch do {
++	case "start", "stop", "restart":
++	default:
++		return fmt.Errorf("unknown service action %q", do)
++	}
++	n, err := psiphonCheckName(name)
++	if err != nil {
++		return err
++	}
++	if !fileExists(filepath.Join(psiphonInstDir, n+".json")) {
++		return errors.New("that region has not been added")
++	}
++	out, err := exec.Command("systemctl", do, psiphonUnit+"@"+n).CombinedOutput()
++	if err != nil {
++		return fmt.Errorf("systemctl %s: %v: %s", do, err, strings.TrimSpace(string(out)))
++	}
++	return nil
++}
++
++// PsiphonLogs returns the last lines of one instance's journal. The config
++// (which holds the operator's ids) is never included.
++func PsiphonLogs(name string) string {
++	n, err := psiphonCheckName(name)
++	if err != nil {
++		return ""
++	}
++	out, err := exec.Command("journalctl", "-u", psiphonUnit+"@"+n, "-n", "80", "--no-pager", "-o", "short-iso").CombinedOutput()
++	if err != nil && len(out) == 0 {
++		return ""
++	}
++	return ansiRe.ReplaceAllString(string(out), "")
++}
++
++// ---------------------------------------------------------------------------
++// Region tests: a throw-away Psiphon instance on a random loopback port, a probe
++// request through it, then the process is killed. Independent of added regions.
++// ---------------------------------------------------------------------------
++
++// PsiphonTestResult is the outcome of one region test.
++type PsiphonTestResult struct {
++	Key       string `json:"key"`    // instance name: "auto" or country code
++	Region    string `json:"region"` // "" = automatic
++	State     string `json:"state"`  // queued | testing | ok | fail
++	Ms        int    `json:"ms"`     // latency of a request through the tunnel
++	ConnectMs int    `json:"connectMs"`
++	Exit      string `json:"exit"` // exit country reported by the probe
++	Error     string `json:"error"`
++}
++
++var psiphonTests = struct {
++	mu  sync.Mutex
++	m   map[string]*PsiphonTestResult
++	sem chan struct{}
++}{
++	m:   map[string]*PsiphonTestResult{},
++	sem: make(chan struct{}, 3),
++}
++
++// StartPsiphonTests queues a background test for every region in the
++// comma-separated list. from selects where the test runs; only the main server
++// is supported.
++func StartPsiphonTests(from, csv string) error {
++	if f := strings.ToLower(strings.TrimSpace(from)); f != "" && f != "main" {
++		return errors.New("tests can only run from the main server")
++	}
++	names, err := psiphonParseRegions(csv)
++	if err != nil {
++		return err
++	}
++	if !isExecutableFile(psiphonBinPath) {
++		return errors.New("psiphon is not installed")
++	}
++	if _, err := psiphonBaseRaw(); err != nil {
++		return err
++	}
++	psiphonTests.mu.Lock()
++	defer psiphonTests.mu.Unlock()
++	for _, n := range names {
++		if cur, ok := psiphonTests.m[n]; ok && (cur.State == "queued" || cur.State == "testing") {
++			continue
++		}
++		psiphonTests.m[n] = &PsiphonTestResult{Key: n, Region: psiphonRegionOfName(n), State: "queued"}
++		go runPsiphonTest(n)
++	}
++	return nil
++}
++
++func runPsiphonTest(name string) {
++	psiphonTests.sem <- struct{}{}
++	defer func() { <-psiphonTests.sem }()
++
++	psiphonTests.mu.Lock()
++	if cur, ok := psiphonTests.m[name]; ok {
++		cur.State = "testing"
++	}
++	psiphonTests.mu.Unlock()
++
++	res := testPsiphonRegion(name)
++
++	psiphonTests.mu.Lock()
++	psiphonTests.m[name] = &res
++	psiphonTests.mu.Unlock()
++}
++
++// PsiphonTestResults returns a snapshot of all known test results.
++func PsiphonTestResults() []PsiphonTestResult {
++	psiphonTests.mu.Lock()
++	defer psiphonTests.mu.Unlock()
++	out := make([]PsiphonTestResult, 0, len(psiphonTests.m))
++	for _, r := range psiphonTests.m {
++		out = append(out, *r)
++	}
++	sort.Slice(out, func(i, j int) bool { return out[i].Key < out[j].Key })
++	return out
++}
++
++// psiphonTail keeps the last bytes of a process's output for error messages.
++type psiphonTail struct {
++	mu sync.Mutex
++	b  []byte
++}
++
++func (t *psiphonTail) Write(p []byte) (int, error) {
++	t.mu.Lock()
++	defer t.mu.Unlock()
++	t.b = append(t.b, p...)
++	if len(t.b) > 4096 {
++		t.b = t.b[len(t.b)-4096:]
++	}
++	return len(p), nil
++}
++
++func (t *psiphonTail) last() string {
++	t.mu.Lock()
++	defer t.mu.Unlock()
++	lines := strings.Split(strings.TrimSpace(string(t.b)), "\n")
++	l := strings.TrimSpace(lines[len(lines)-1])
++	if len(l) > 200 {
++		l = l[:200]
++	}
++	return l
++}
++
++func testPsiphonRegion(name string) PsiphonTestResult {
++	res := PsiphonTestResult{Key: name, Region: psiphonRegionOfName(name), State: "fail"}
++
++	raw, err := psiphonBaseRaw()
++	if err != nil {
++		res.Error = err.Error()
++		return res
++	}
++	if !isExecutableFile(psiphonBinPath) {
++		res.Error = "psiphon is not installed"
++		return res
++	}
++	tmp, err := os.MkdirTemp("", "psiphon-test-*")
++	if err != nil {
++		res.Error = err.Error()
++		return res
++	}
++	defer os.RemoveAll(tmp)
++
++	ln, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		res.Error = err.Error()
++		return res
++	}
++	port := ln.Addr().(*net.TCPAddr).Port
++	ln.Close()
++
++	cfg, err := BuildPsiphonConfig(raw, port, res.Region)
++	if err != nil {
++		res.Error = err.Error()
++		return res
++	}
++	cfgPath := filepath.Join(tmp, "config.json")
++	dataDir := filepath.Join(tmp, "data")
++	if err := os.WriteFile(cfgPath, cfg, 0o600); err != nil {
++		res.Error = err.Error()
++		return res
++	}
++	if err := os.MkdirAll(dataDir, 0o700); err != nil {
++		res.Error = err.Error()
++		return res
++	}
++
++	ctx, cancel := context.WithTimeout(context.Background(), psiphonTestTimeout)
++	defer cancel()
++
++	tail := &psiphonTail{}
++	cmd := exec.CommandContext(ctx, psiphonBinPath, "-config", cfgPath, "-dataRootDirectory", dataDir, "-formatNotices")
++	cmd.Stdout = tail
++	cmd.Stderr = tail
++	if err := cmd.Start(); err != nil {
++		res.Error = err.Error()
++		return res
++	}
++	exited := make(chan struct{})
++	go func() {
++		_ = cmd.Wait()
++		close(exited)
++	}()
++	// Runs before the temp dir is removed (defers are LIFO): kill the process
++	// first, then wait for it to be gone.
++	defer func() {
++		cancel()
++		<-exited
++	}()
++
++	start := time.Now()
++	for {
++		exit, perr := psiphonProbe(ctx, port)
++		if perr == nil {
++			res.ConnectMs = int(time.Since(start) / time.Millisecond)
++			t0 := time.Now()
++			if _, err2 := psiphonProbe(ctx, port); err2 == nil {
++				res.Ms = int(time.Since(t0) / time.Millisecond)
++			} else {
++				res.Ms = res.ConnectMs
++			}
++			res.Exit = exit
++			res.State = "ok"
++			return res
++		}
++		select {
++		case <-exited:
++			res.Error = "tunnel core exited: " + tail.last()
++			return res
++		case <-ctx.Done():
++			res.Error = "no tunnel established within " + psiphonTestTimeout.String()
++			return res
++		case <-time.After(time.Second):
++		}
++	}
++}
++
++// psiphonProbe fetches a tiny page through the SOCKS5 proxy on 127.0.0.1:port
++// and returns the exit country the page reports (may be empty).
++func psiphonProbe(ctx context.Context, port int) (string, error) {
++	proxy := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
++	tr := &http.Transport{
++		DialContext: func(c context.Context, _, addr string) (net.Conn, error) {
++			return psiphonSocksDial(c, proxy, addr)
++		},
++		TLSHandshakeTimeout: 10 * time.Second,
++		DisableKeepAlives:   true,
++	}
++	defer tr.CloseIdleConnections()
++	cl := &http.Client{Transport: tr, Timeout: 20 * time.Second}
++
++	req, err := http.NewRequestWithContext(ctx, http.MethodGet, psiphonProbeURL, nil)
++	if err != nil {
++		return "", err
++	}
++	resp, err := cl.Do(req)
++	if err != nil {
++		return "", err
++	}
++	defer resp.Body.Close()
++	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
++	if resp.StatusCode != http.StatusOK {
++		return "", fmt.Errorf("probe returned HTTP %d", resp.StatusCode)
++	}
++	loc := ""
++	for _, ln := range strings.Split(string(body), "\n") {
++		if strings.HasPrefix(ln, "loc=") {
++			loc = strings.ToUpper(strings.TrimSpace(ln[4:]))
++		}
++	}
++	return loc, nil
++}
++
++// psiphonSocksDial opens a TCP connection to target ("host:port", resolved by
++// the proxy) through a no-auth SOCKS5 proxy.
++func psiphonSocksDial(ctx context.Context, proxyAddr, target string) (net.Conn, error) {
++	d := net.Dialer{Timeout: 5 * time.Second}
++	c, err := d.DialContext(ctx, "tcp", proxyAddr)
++	if err != nil {
++		return nil, err
++	}
++	fail := func(e error) (net.Conn, error) {
++		c.Close()
++		return nil, e
++	}
++	host, portStr, err := net.SplitHostPort(target)
++	if err != nil {
++		return fail(err)
++	}
++	port, err := strconv.Atoi(portStr)
++	if err != nil || len(host) == 0 || len(host) > 255 {
++		return fail(errors.New("bad socks5 target"))
++	}
++	_ = c.SetDeadline(time.Now().Add(15 * time.Second))
++
++	if _, err := c.Write([]byte{5, 1, 0}); err != nil {
++		return fail(err)
++	}
++	var rep [2]byte
++	if _, err := io.ReadFull(c, rep[:]); err != nil {
++		return fail(err)
++	}
++	if rep[0] != 5 || rep[1] != 0 {
++		return fail(errors.New("socks5 handshake refused"))
++	}
++	req := append([]byte{5, 1, 0, 3, byte(len(host))}, host...)
++	req = append(req, byte(port>>8), byte(port))
++	if _, err := c.Write(req); err != nil {
++		return fail(err)
++	}
++	var hdr [4]byte
++	if _, err := io.ReadFull(c, hdr[:]); err != nil {
++		return fail(err)
++	}
++	if hdr[1] != 0 {
++		return fail(fmt.Errorf("socks5 connect failed (code %d)", hdr[1]))
++	}
++	skip := 0
++	switch hdr[3] {
++	case 1:
++		skip = 4
++	case 4:
++		skip = 16
++	case 3:
++		var l [1]byte
++		if _, err := io.ReadFull(c, l[:]); err != nil {
++			return fail(err)
++		}
++		skip = int(l[0])
++	default:
++		return fail(errors.New("socks5 bad reply"))
++	}
++	if _, err := io.CopyN(io.Discard, c, int64(skip+2)); err != nil {
++		return fail(err)
++	}
++	_ = c.SetDeadline(time.Time{})
++	return c, nil
++}
+diff --git a/web/service/psiphon.sh b/web/service/psiphon.sh
+new file mode 100644
+index 0000000..ce09ce1
+--- /dev/null
++++ b/web/service/psiphon.sh
+@@ -0,0 +1,129 @@
++#!/bin/bash
++# Psiphon outbound installer for vpn-ui.
++#
++# Installs the official psiphon-tunnel-core console client and a systemd
++# TEMPLATE unit (psiphon-vpnui@<region>.service). The panel creates one instance
++# per selected region, each with its own config in /etc/psiphon/inst/<region>.json
++# and its own loopback SOCKS5 port. The panel writes /etc/psiphon/base.json (0600)
++# BEFORE running this script; the operator supplies PropagationChannelId /
++# SponsorId (issued by Psiphon Inc.).
++#
++# Usage: psiphon.sh --install | --uninstall
++
++export DEBIAN_FRONTEND=noninteractive
++export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin${PATH:+:$PATH}"
++export HOME="${HOME:-/root}"
++
++BIN_DIR="/opt/psiphon"
++BIN="$BIN_DIR/psiphon-tunnel-core"
++CONF_DIR="/etc/psiphon"
++BASE="$CONF_DIR/base.json"
++LEGACY_CONF="$CONF_DIR/psiphon.json"
++INST_DIR="$CONF_DIR/inst"
++DATA_DIR="/var/lib/psiphon"
++UNIT_NAME="psiphon-vpnui"
++UNIT="/etc/systemd/system/${UNIT_NAME}@.service"
++LEGACY_UNIT="/etc/systemd/system/${UNIT_NAME}.service"
++BIN_URL="${PSIPHON_BIN_URL:-https://raw.githubusercontent.com/Psiphon-Labs/psiphon-tunnel-core-binaries/master/linux/psiphon-tunnel-core-x86_64}"
++
++die() { echo "error: $*"; exit 1; }
++
++root_check() { [ "$(id -u)" -eq 0 ] || die "this script must be run as root"; }
++
++need_systemd() { command -v systemctl >/dev/null 2>&1 || die "systemd is required"; }
++
++instance_names() {
++    for f in "$INST_DIR"/*.json; do
++        [ -e "$f" ] || continue
++        basename "$f" .json
++    done
++}
++
++do_install() {
++    root_check
++    need_systemd
++
++    case "$(uname -m)" in
++        x86_64|amd64) ;;
++        *) die "Psiphon's official Linux console client is only published for x86_64 (this host: $(uname -m))" ;;
++    esac
++
++    [ -s "$BASE" ] || die "missing $BASE (the panel writes it before running this script)"
++    command -v curl >/dev/null 2>&1 || { apt-get install -y curl 2>/dev/null || dnf install -y curl 2>/dev/null || yum install -y curl 2>/dev/null || die "curl is required"; }
++
++    # Upgrade from the old single-region install, if any.
++    if [ -f "$LEGACY_UNIT" ]; then
++        echo "Removing the old single-region Psiphon service..."
++        systemctl disable --now "${UNIT_NAME}.service" >/dev/null 2>&1 || true
++        rm -f "$LEGACY_UNIT"
++    fi
++    rm -f "$LEGACY_CONF"
++
++    echo "Stopping running Psiphon regions..."
++    for n in $(instance_names); do
++        systemctl stop "${UNIT_NAME}@${n}" >/dev/null 2>&1 || true
++    done
++
++    install -d -m 0755 "$BIN_DIR"
++    install -d -m 0700 "$CONF_DIR" "$INST_DIR" "$DATA_DIR"
++    chmod 0600 "$BASE"
++
++    echo "Downloading psiphon-tunnel-core..."
++    curl -fL --retry 3 --connect-timeout 20 -o "$BIN.tmp" "$BIN_URL" || die "download failed: $BIN_URL"
++    [ -s "$BIN.tmp" ] || die "downloaded file is empty"
++    chmod 0755 "$BIN.tmp"
++    mv -f "$BIN.tmp" "$BIN"
++    "$BIN" -version >/dev/null 2>&1 || echo "warning: could not run '$BIN -version' (continuing)"
++
++    echo "Writing systemd template unit..."
++    cat > "$UNIT" <<UNITEOF
++[Unit]
++Description=Psiphon tunnel core (%i) SOCKS5 outbound for vpn-ui
++After=network-online.target
++Wants=network-online.target
++
++[Service]
++Type=simple
++ExecStart=$BIN -config $INST_DIR/%i.json -dataRootDirectory $DATA_DIR/%i -formatNotices
++Restart=always
++RestartSec=5
++NoNewPrivileges=true
++ProtectHome=true
++ProtectSystem=full
++ReadWritePaths=$DATA_DIR
++
++[Install]
++WantedBy=multi-user.target
++UNITEOF
++
++    systemctl daemon-reload
++
++    # Bring back regions that were added before this (re)install.
++    for n in $(instance_names); do
++        install -d -m 0700 "$DATA_DIR/$n"
++        systemctl enable --now "${UNIT_NAME}@${n}" >/dev/null 2>&1 || echo "warning: could not start region $n"
++    done
++
++    echo "Psiphon is installed. Pick regions in the panel and click Add selected."
++}
++
++do_uninstall() {
++    root_check
++    echo "Removing Psiphon..."
++    if command -v systemctl >/dev/null 2>&1; then
++        for n in $(instance_names); do
++            systemctl disable --now "${UNIT_NAME}@${n}" >/dev/null 2>&1 || true
++        done
++        systemctl disable --now "${UNIT_NAME}.service" >/dev/null 2>&1 || true
++    fi
++    rm -f "$UNIT" "$LEGACY_UNIT"
++    command -v systemctl >/dev/null 2>&1 && systemctl daemon-reload >/dev/null 2>&1
++    rm -rf "$BIN_DIR" "$CONF_DIR" "$DATA_DIR"
++    echo "Psiphon removed."
++}
++
++case "$1" in
++    --install|install|--reinstall|reinstall) do_install ;;
++    --uninstall|uninstall) do_uninstall ;;
++    *) echo "usage: $0 --install | --uninstall"; exit 2 ;;
++esac
+diff --git a/web/service/psiphon_test.go b/web/service/psiphon_test.go
+new file mode 100644
+index 0000000..cf766de
+--- /dev/null
++++ b/web/service/psiphon_test.go
+@@ -0,0 +1,177 @@
++package service
++
++import (
++	"context"
++	"encoding/json"
++	"io"
++	"net"
++	"strings"
++	"testing"
++	"time"
++)
++
++func TestBuildPsiphonConfig(t *testing.T) {
++	good := `{"PropagationChannelId":"AAAA","SponsorId":"BBBB","LocalHttpProxyPort":8080,"ListenInterface":"any","Extra":1}`
++
++	out, err := BuildPsiphonConfig(good, 1090, "de")
++	if err != nil {
++		t.Fatal(err)
++	}
++	var m map[string]any
++	if err := json.Unmarshal(out, &m); err != nil {
++		t.Fatal(err)
++	}
++	if m["LocalSocksProxyPort"] != float64(1090) {
++		t.Errorf("socks port not forced: %v", m["LocalSocksProxyPort"])
++	}
++	if m["DisableLocalHTTPProxy"] != true {
++		t.Error("http proxy must be disabled")
++	}
++	if _, ok := m["LocalHttpProxyPort"]; ok {
++		t.Error("LocalHttpProxyPort must be removed")
++	}
++	if _, ok := m["ListenInterface"]; ok {
++		t.Error("ListenInterface must be removed so the proxy stays on loopback")
++	}
++	if m["EgressRegion"] != "DE" {
++		t.Errorf("region not normalised: %v", m["EgressRegion"])
++	}
++	if m["Extra"] != float64(1) {
++		t.Error("unknown operator fields must be preserved")
++	}
++
++	// out-of-range port falls back to the default
++	out, _ = BuildPsiphonConfig(good, 0, "")
++	_ = json.Unmarshal(out, &m)
++	if m["LocalSocksProxyPort"] != float64(DefaultPsiphonSocksPort) {
++		t.Errorf("default port not applied: %v", m["LocalSocksProxyPort"])
++	}
++
++	for name, in := range map[string]string{
++		"not json":        `{`,
++		"missing sponsor": `{"PropagationChannelId":"A"}`,
++		"missing channel": `{"SponsorId":"B"}`,
++		"empty ids":       `{"PropagationChannelId":" ","SponsorId":""}`,
++	} {
++		if _, err := BuildPsiphonConfig(in, 1081, ""); err == nil {
++			t.Errorf("%s: expected error", name)
++		}
++	}
++	if _, err := BuildPsiphonConfig(good, 1081, "DEU"); err == nil || !strings.Contains(err.Error(), "2-letter") {
++		t.Errorf("bad region should be rejected, got %v", err)
++	}
++}
++
++// An automatic instance must not inherit an EgressRegion left in the base config.
++func TestBuildPsiphonConfigAutoClearsRegion(t *testing.T) {
++	raw := `{"PropagationChannelId":"A","SponsorId":"B","EgressRegion":"FR"}`
++	out, err := BuildPsiphonConfig(raw, 1082, "")
++	if err != nil {
++		t.Fatal(err)
++	}
++	var m map[string]any
++	if err := json.Unmarshal(out, &m); err != nil {
++		t.Fatal(err)
++	}
++	if _, ok := m["EgressRegion"]; ok {
++		t.Error("EgressRegion must be removed for the automatic instance")
++	}
++}
++
++func TestPsiphonInstName(t *testing.T) {
++	for in, want := range map[string]string{"": "auto", "AUTO": "auto", " de ": "de", "US": "us"} {
++		got, err := psiphonInstName(in)
++		if err != nil || got != want {
++			t.Errorf("psiphonInstName(%q) = %q, %v; want %q", in, got, err, want)
++		}
++	}
++	for _, bad := range []string{"deu", "d", "1a", "../x"} {
++		if _, err := psiphonInstName(bad); err == nil {
++			t.Errorf("psiphonInstName(%q) should fail", bad)
++		}
++	}
++	if psiphonRegionOfName("auto") != "" || psiphonRegionOfName("de") != "DE" {
++		t.Error("psiphonRegionOfName mismatch")
++	}
++	if _, err := psiphonCheckName(" "); err == nil {
++		t.Error("an empty explicit name must be rejected")
++	}
++}
++
++func TestPsiphonParseRegions(t *testing.T) {
++	got, err := psiphonParseRegions("de, US,,de,auto")
++	if err != nil {
++		t.Fatal(err)
++	}
++	if strings.Join(got, ",") != "de,us,auto" {
++		t.Errorf("got %v", got)
++	}
++	if _, err := psiphonParseRegions(" , "); err == nil {
++		t.Error("empty list must be rejected")
++	}
++	if _, err := psiphonParseRegions("de,xyz"); err == nil {
++		t.Error("invalid region must be rejected")
++	}
++}
++
++func TestPsiphonNextPort(t *testing.T) {
++	p, err := psiphonNextPort(map[int]bool{DefaultPsiphonSocksPort: true})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if p <= DefaultPsiphonSocksPort {
++		t.Errorf("used port was handed out again: %d", p)
++	}
++}
++
++func TestPsiphonSocksDial(t *testing.T) {
++	ln, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer ln.Close()
++	gotHost := make(chan string, 1)
++	go func() {
++		c, err := ln.Accept()
++		if err != nil {
++			return
++		}
++		defer c.Close()
++		greet := make([]byte, 3)
++		if _, err := io.ReadFull(c, greet); err != nil {
++			return
++		}
++		c.Write([]byte{5, 0})
++		hdr := make([]byte, 5) // ver cmd rsv atyp len
++		if _, err := io.ReadFull(c, hdr); err != nil {
++			return
++		}
++		rest := make([]byte, int(hdr[4])+2)
++		if _, err := io.ReadFull(c, rest); err != nil {
++			return
++		}
++		gotHost <- string(rest[:len(rest)-2])
++		c.Write([]byte{5, 0, 0, 1, 0, 0, 0, 0, 0, 0})
++		c.Write([]byte("hello"))
++	}()
++
++	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++	defer cancel()
++	c, err := psiphonSocksDial(ctx, ln.Addr().String(), "example.com:443")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer c.Close()
++	buf := make([]byte, 5)
++	if _, err := io.ReadFull(c, buf); err != nil || string(buf) != "hello" {
++		t.Fatalf("tunnel data not passed through: %q, %v", buf, err)
++	}
++	select {
++	case h := <-gotHost:
++		if h != "example.com" {
++			t.Errorf("proxy got host %q", h)
++		}
++	case <-time.After(2 * time.Second):
++		t.Error("proxy never saw the CONNECT request")
++	}
++}
+diff --git a/web/service/uninstall.go b/web/service/uninstall.go
+index 176bc08..8a786fe 100644
+--- a/web/service/uninstall.go
++++ b/web/service/uninstall.go
+@@ -126,6 +126,7 @@ func Uninstall(opts UninstallOptions) *UninstallReport {
+ 	//    for the same reason as 2b: warp is an OUTBOUND this box dials out
+ 	//    through, not one of the cores that serve users on it.
+ 	uninstallWarpSocks(r)
++	uninstallPsiphon(r)
+ 
+ 	// Steps 5-9b are everything the installed CORES own: their units, the shared
+ 	// data plane, their configs, their bundled trees. Then the restores that hand
+@@ -549,6 +550,36 @@ func uninstallWarpSocks(r *UninstallReport) {
+ 	r.fail("warp uninstall", fmt.Errorf("timed out after 3m"))
+ }
+ 
++// uninstallPsiphon removes the Psiphon outbound service (if present) via its
++// bundled installer's --uninstall path, blocking until the background run ends.
++func uninstallPsiphon(r *UninstallReport) {
++	if !PsiphonInstalled() {
++		return
++	}
++	logger.Info("uninstall: removing psiphon")
++	started, err := StartPsiphon("uninstall", 0, "", "")
++	if err != nil || !started {
++		if err == nil {
++			err = fmt.Errorf("another psiphon run is already in progress")
++		}
++		r.fail("psiphon uninstall", err)
++		return
++	}
++	deadline := time.Now().Add(150 * time.Second)
++	for time.Now().Before(deadline) {
++		if st := PsiphonState(); st.Done {
++			if st.Success {
++				r.Removed = append(r.Removed, "psiphon (SOCKS outbound)")
++			} else {
++				r.fail("psiphon uninstall", fmt.Errorf("uninstaller reported failure"))
++			}
++			return
++		}
++		time.Sleep(500 * time.Millisecond)
++	}
++	r.fail("psiphon uninstall", fmt.Errorf("timed out after 3m"))
++}
++
+ // removePath deletes a file or directory tree, recording the outcome. A path
+ // that's already absent is silently skipped (not an error).
+ func removePath(r *UninstallReport, path string) {
+diff --git a/web/translation/translate.ar_EG.toml b/web/translation/translate.ar_EG.toml
+index ecceccf..af6ae39 100644
+--- a/web/translation/translate.ar_EG.toml
++++ b/web/translation/translate.ar_EG.toml
+@@ -757,6 +757,8 @@
+ "warpRoutingDesc" = "الخيارات دي هتوجه الترافيك بناءً على وجهة معينة عبر WARP."
+ "nordRouting" = "توجيه NordVPN"
+ "nordRoutingDesc" = "الخيارات دي هتوجه الترافيك بناءً على وجهة معينة عبر NordVPN."
++"psiphonRouting" = "Psiphon Routing"
++"psiphonRoutingDesc" = "These options will route traffic based on a specific destination via Psiphon."
+ "Template" = "قالب إعدادات Xray المتقدم"
+ "TemplateDesc" = "ملف إعدادات Xray النهائي هيتولد بناءً على القالب ده."
+ "FreedomStrategy" = "استراتيجية بروتوكول الحرية"
+@@ -820,6 +822,39 @@
+ "warpSocksReinstall" = "Reinstall"
+ "warpSocksUninstall" = "Uninstall"
+ "warpSocksAdded" = "SOCKS outbound added — Xray now routes through the local WARP proxy."
++"psiphonTitle" = "Add Psiphon"
++"psiphonHint" = "Psiphon is a free third-party network. Pick the countries traffic should leave from; Psiphon chooses the server. Speed and availability are not guaranteed, and only TCP traffic is carried."
++"psiphonSetupFirst" = "First install the Psiphon tunnel core with your own config. PropagationChannelId and SponsorId are issued by Psiphon Inc."
++"psiphonLegacy" = "An older single-region Psiphon install was found. Installing upgrades it; its old psiphon outbound is replaced by one outbound per region."
++"psiphonConfig" = "Psiphon config (JSON)"
++"psiphonConfigHint" = "Paste the JSON config provided by Psiphon. The panel sets the local SOCKS ports and disables the local HTTP proxy itself."
++"psiphonConfigKeep" = "Leave empty to keep the saved config."
++"psiphonInstall" = "Install"
++"psiphonReinstall" = "Reinstall"
++"psiphonUninstall" = "Uninstall"
++"psiphonSettings" = "Settings"
++"psiphonTestFrom" = "Test from"
++"psiphonMainServer" = "Main server"
++"psiphonTestFromHelp" = "The server that runs the Psiphon connection for the test."
++"psiphonRegions" = "Regions"
++"psiphonTestAll" = "Test all"
++"psiphonSearch" = "Search regions"
++"psiphonAuto" = "Automatic (best)"
++"psiphonNoMatch" = "No matching region."
++"psiphonTest" = "Test"
++"psiphonTesting" = "Testing"
++"psiphonQueued" = "Queued"
++"psiphonFailed" = "Failed"
++"psiphonAddSelected" = "Add selected"
++"psiphonAddedTag" = "Added"
++"psiphonRemoveConfirm" = "Remove this region?"
++"psiphonAdded" = "SOCKS outbounds added. Click Save on the Xray page to apply them."
++"psiphonMissing" = "Some added regions have no outbound in the Xray config."
++"psiphonAddOutbound" = "Add SOCKS Outbound"
++"psiphonLogs" = "Logs"
++"psiphonStatusActive" = "Connected"
++"psiphonStatusConnecting" = "Connecting"
++"psiphonStatusStopped" = "Stopped"
+ "addOutbound" = "أضف مخرج"
+ "addReverse" = "أضف عكسي"
+ "editOutbound" = "عدل المخرج"
+diff --git a/web/translation/translate.en_US.toml b/web/translation/translate.en_US.toml
+index 1938162..9546463 100644
+--- a/web/translation/translate.en_US.toml
++++ b/web/translation/translate.en_US.toml
+@@ -914,6 +914,8 @@
+ "warpRoutingDesc" = "These options will route traffic based on a specific destination via WARP."
+ "nordRouting" = "NordVPN Routing"
+ "nordRoutingDesc" = "These options will route traffic based on a specific destination via NordVPN."
++"psiphonRouting" = "Psiphon Routing"
++"psiphonRoutingDesc" = "These options will route traffic based on a specific destination via Psiphon."
+ "Template" = "Advanced Xray Configuration Template"
+ "TemplateDesc" = "The final Xray config file will be generated based on this template."
+ "FreedomStrategy" = "Freedom Protocol Strategy"
+@@ -978,6 +980,39 @@
+ "warpSocksReinstall" = "Reinstall"
+ "warpSocksUninstall" = "Uninstall"
+ "warpSocksAdded" = "SOCKS outbound added. Xray now routes through the local WARP proxy."
++"psiphonTitle" = "Add Psiphon"
++"psiphonHint" = "Psiphon is a free third-party network. Pick the countries traffic should leave from; Psiphon chooses the server. Speed and availability are not guaranteed, and only TCP traffic is carried."
++"psiphonSetupFirst" = "First install the Psiphon tunnel core with your own config. PropagationChannelId and SponsorId are issued by Psiphon Inc."
++"psiphonLegacy" = "An older single-region Psiphon install was found. Installing upgrades it; its old psiphon outbound is replaced by one outbound per region."
++"psiphonConfig" = "Psiphon config (JSON)"
++"psiphonConfigHint" = "Paste the JSON config provided by Psiphon. The panel sets the local SOCKS ports and disables the local HTTP proxy itself."
++"psiphonConfigKeep" = "Leave empty to keep the saved config."
++"psiphonInstall" = "Install"
++"psiphonReinstall" = "Reinstall"
++"psiphonUninstall" = "Uninstall"
++"psiphonSettings" = "Settings"
++"psiphonTestFrom" = "Test from"
++"psiphonMainServer" = "Main server"
++"psiphonTestFromHelp" = "The server that runs the Psiphon connection for the test."
++"psiphonRegions" = "Regions"
++"psiphonTestAll" = "Test all"
++"psiphonSearch" = "Search regions"
++"psiphonAuto" = "Automatic (best)"
++"psiphonNoMatch" = "No matching region."
++"psiphonTest" = "Test"
++"psiphonTesting" = "Testing"
++"psiphonQueued" = "Queued"
++"psiphonFailed" = "Failed"
++"psiphonAddSelected" = "Add selected"
++"psiphonAddedTag" = "Added"
++"psiphonRemoveConfirm" = "Remove this region?"
++"psiphonAdded" = "SOCKS outbounds added. Click Save on the Xray page to apply them."
++"psiphonMissing" = "Some added regions have no outbound in the Xray config."
++"psiphonAddOutbound" = "Add SOCKS Outbound"
++"psiphonLogs" = "Logs"
++"psiphonStatusActive" = "Connected"
++"psiphonStatusConnecting" = "Connecting"
++"psiphonStatusStopped" = "Stopped"
+ "sshOutHint" = "Route Xray out through a remote SSH server. The panel keeps a tunnel to it and exposes a local SOCKS5 proxy, and adds a matching 'socks' outbound (with the tag you choose) so routing and reverse can target it. Click Save on the Xray page after adding one to apply the config."
+ "sshOutNone" = "No SSH outbounds yet."
+ "sshOutAdd" = "Add SSH Outbound"
+diff --git a/web/translation/translate.es_ES.toml b/web/translation/translate.es_ES.toml
+index 836c274..f40bed4 100644
+--- a/web/translation/translate.es_ES.toml
++++ b/web/translation/translate.es_ES.toml
+@@ -757,6 +757,8 @@
+ "warpRoutingDesc" = "Precaución: Antes de usar estas opciones, instale WARP en modo de proxy socks5 en su servidor siguiendo los pasos en el GitHub del panel. WARP enrutará el tráfico a los sitios web a través de los servidores de Cloudflare."
+ "nordRouting" = "Enrutamiento NordVPN"
+ "nordRoutingDesc" = "Estas opciones enrutarán el tráfico basado en un destino específico a través de NordVPN."
++"psiphonRouting" = "Psiphon Routing"
++"psiphonRoutingDesc" = "These options will route traffic based on a specific destination via Psiphon."
+ "Template" = "Plantilla de Configuración de Xray"
+ "TemplateDesc" = "Genera el archivo de configuración final de Xray basado en esta plantilla."
+ "FreedomStrategy" = "Configurar Estrategia para el Protocolo Freedom"
+@@ -820,6 +822,39 @@
+ "warpSocksReinstall" = "Reinstall"
+ "warpSocksUninstall" = "Uninstall"
+ "warpSocksAdded" = "SOCKS outbound added — Xray now routes through the local WARP proxy."
++"psiphonTitle" = "Add Psiphon"
++"psiphonHint" = "Psiphon is a free third-party network. Pick the countries traffic should leave from; Psiphon chooses the server. Speed and availability are not guaranteed, and only TCP traffic is carried."
++"psiphonSetupFirst" = "First install the Psiphon tunnel core with your own config. PropagationChannelId and SponsorId are issued by Psiphon Inc."
++"psiphonLegacy" = "An older single-region Psiphon install was found. Installing upgrades it; its old psiphon outbound is replaced by one outbound per region."
++"psiphonConfig" = "Psiphon config (JSON)"
++"psiphonConfigHint" = "Paste the JSON config provided by Psiphon. The panel sets the local SOCKS ports and disables the local HTTP proxy itself."
++"psiphonConfigKeep" = "Leave empty to keep the saved config."
++"psiphonInstall" = "Install"
++"psiphonReinstall" = "Reinstall"
++"psiphonUninstall" = "Uninstall"
++"psiphonSettings" = "Settings"
++"psiphonTestFrom" = "Test from"
++"psiphonMainServer" = "Main server"
++"psiphonTestFromHelp" = "The server that runs the Psiphon connection for the test."
++"psiphonRegions" = "Regions"
++"psiphonTestAll" = "Test all"
++"psiphonSearch" = "Search regions"
++"psiphonAuto" = "Automatic (best)"
++"psiphonNoMatch" = "No matching region."
++"psiphonTest" = "Test"
++"psiphonTesting" = "Testing"
++"psiphonQueued" = "Queued"
++"psiphonFailed" = "Failed"
++"psiphonAddSelected" = "Add selected"
++"psiphonAddedTag" = "Added"
++"psiphonRemoveConfirm" = "Remove this region?"
++"psiphonAdded" = "SOCKS outbounds added. Click Save on the Xray page to apply them."
++"psiphonMissing" = "Some added regions have no outbound in the Xray config."
++"psiphonAddOutbound" = "Add SOCKS Outbound"
++"psiphonLogs" = "Logs"
++"psiphonStatusActive" = "Connected"
++"psiphonStatusConnecting" = "Connecting"
++"psiphonStatusStopped" = "Stopped"
+ "addOutbound" = "Agregar salida"
+ "addReverse" = "Agregar reverso"
+ "editOutbound" = "Editar salida"
+diff --git a/web/translation/translate.fa_IR.toml b/web/translation/translate.fa_IR.toml
+index 9fe93fd..6d7e1c6 100644
+--- a/web/translation/translate.fa_IR.toml
++++ b/web/translation/translate.fa_IR.toml
+@@ -756,6 +756,8 @@
+ "warpRoutingDesc" = "این گزینه‌ها ترافیک‌ را از طریق وارپ کلادفلر به مقصد هدایت می‌کند"
+ "nordRouting" = "مسیریابی NordVPN"
+ "nordRoutingDesc" = "این گزینه‌ها ترافیک را بر اساس مقصد خاص از طریق NordVPN مسیریابی می‌کنند."
++"psiphonRouting" = "مسیریابی Psiphon"
++"psiphonRoutingDesc" = "این گزینه‌ها ترافیک را بر اساس مقصد خاص از طریق Psiphon مسیریابی می‌کنند."
+ "Template" = "‌پیکربندی پیشرفته الگو ایکس‌ری"
+ "TemplateDesc" = "فایل پیکربندی نهایی ایکس‌ری بر اساس این الگو ایجاد می‌شود"
+ "FreedomStrategy" = "Freedom استراتژی پروتکل"
+@@ -819,6 +821,39 @@
+ "warpSocksReinstall" = "Reinstall"
+ "warpSocksUninstall" = "Uninstall"
+ "warpSocksAdded" = "SOCKS outbound added — Xray now routes through the local WARP proxy."
++"psiphonTitle" = "افزودن Psiphon"
++"psiphonHint" = "Psiphon یک شبکه رایگان و شخص ثالث است. کشورهایی را که ترافیک باید از آن‌ها خارج شود انتخاب کنید؛ سرور را خود Psiphon انتخاب می‌کند. سرعت و دسترس‌پذیری تضمین نمی‌شود و فقط ترافیک TCP عبور داده می‌شود."
++"psiphonSetupFirst" = "ابتدا هسته Psiphon را با کانفیگ خودتان نصب کنید. مقادیر PropagationChannelId و SponsorId را شرکت Psiphon Inc. صادر می‌کند."
++"psiphonLegacy" = "نصب قدیمی تک‌منطقه‌ای Psiphon پیدا شد. نصب مجدد آن را ارتقا می‌دهد و خروجی قدیمی psiphon با یک خروجی برای هر منطقه جایگزین می‌شود."
++"psiphonConfig" = "کانفیگ Psiphon (JSON)"
++"psiphonConfigHint" = "کانفیگ JSON ارائه‌شده توسط Psiphon را بچسبانید. پنل خودش پورت‌های SOCKS محلی را تنظیم و پروکسی HTTP محلی را غیرفعال می‌کند."
++"psiphonConfigKeep" = "برای نگه داشتن کانفیگ ذخیره‌شده خالی بگذارید."
++"psiphonInstall" = "نصب"
++"psiphonReinstall" = "نصب مجدد"
++"psiphonUninstall" = "حذف"
++"psiphonSettings" = "تنظیمات"
++"psiphonTestFrom" = "تست از"
++"psiphonMainServer" = "سرور اصلی"
++"psiphonTestFromHelp" = "سروری که اتصال Psiphon را برای تست اجرا می‌کند."
++"psiphonRegions" = "مناطق"
++"psiphonTestAll" = "تست همه"
++"psiphonSearch" = "جستجوی مناطق"
++"psiphonAuto" = "خودکار (بهترین)"
++"psiphonNoMatch" = "منطقه‌ای پیدا نشد."
++"psiphonTest" = "تست"
++"psiphonTesting" = "در حال تست"
++"psiphonQueued" = "در صف"
++"psiphonFailed" = "ناموفق"
++"psiphonAddSelected" = "افزودن انتخاب‌شده‌ها"
++"psiphonAddedTag" = "افزوده شد"
++"psiphonRemoveConfirm" = "این منطقه حذف شود؟"
++"psiphonAdded" = "خروجی‌های SOCKS افزوده شدند. برای اعمال، در صفحه Xray روی ذخیره بزنید."
++"psiphonMissing" = "برای برخی مناطق افزوده‌شده، خروجی‌ای در کانفیگ Xray وجود ندارد."
++"psiphonAddOutbound" = "افزودن خروجی SOCKS"
++"psiphonLogs" = "لاگ‌ها"
++"psiphonStatusActive" = "متصل"
++"psiphonStatusConnecting" = "در حال اتصال"
++"psiphonStatusStopped" = "متوقف"
+ "addOutbound" = "افزودن خروجی"
+ "addReverse" = "افزودن معکوس"
+ "editOutbound" = "ویرایش خروجی"
+diff --git a/web/translation/translate.id_ID.toml b/web/translation/translate.id_ID.toml
+index 7b17da7..dcbd46a 100644
+--- a/web/translation/translate.id_ID.toml
++++ b/web/translation/translate.id_ID.toml
+@@ -756,6 +756,8 @@
+ "warpRoutingDesc" = "Opsi ini akan mengalihkan lalu lintas berdasarkan tujuan tertentu melalui WARP."
+ "nordRouting" = "Routing NordVPN"
+ "nordRoutingDesc" = "Opsi ini akan mengalihkan lalu lintas berdasarkan tujuan tertentu melalui NordVPN."
++"psiphonRouting" = "Psiphon Routing"
++"psiphonRoutingDesc" = "These options will route traffic based on a specific destination via Psiphon."
+ "Template" = "Template Konfigurasi Xray Lanjutan"
+ "TemplateDesc" = "File konfigurasi Xray akhir akan dibuat berdasarkan template ini."
+ "FreedomStrategy" = "Strategi Protokol Freedom"
+@@ -819,6 +821,39 @@
+ "warpSocksReinstall" = "Reinstall"
+ "warpSocksUninstall" = "Uninstall"
+ "warpSocksAdded" = "SOCKS outbound added — Xray now routes through the local WARP proxy."
++"psiphonTitle" = "Add Psiphon"
++"psiphonHint" = "Psiphon is a free third-party network. Pick the countries traffic should leave from; Psiphon chooses the server. Speed and availability are not guaranteed, and only TCP traffic is carried."
++"psiphonSetupFirst" = "First install the Psiphon tunnel core with your own config. PropagationChannelId and SponsorId are issued by Psiphon Inc."
++"psiphonLegacy" = "An older single-region Psiphon install was found. Installing upgrades it; its old psiphon outbound is replaced by one outbound per region."
++"psiphonConfig" = "Psiphon config (JSON)"
++"psiphonConfigHint" = "Paste the JSON config provided by Psiphon. The panel sets the local SOCKS ports and disables the local HTTP proxy itself."
++"psiphonConfigKeep" = "Leave empty to keep the saved config."
++"psiphonInstall" = "Install"
++"psiphonReinstall" = "Reinstall"
++"psiphonUninstall" = "Uninstall"
++"psiphonSettings" = "Settings"
++"psiphonTestFrom" = "Test from"
++"psiphonMainServer" = "Main server"
++"psiphonTestFromHelp" = "The server that runs the Psiphon connection for the test."
++"psiphonRegions" = "Regions"
++"psiphonTestAll" = "Test all"
++"psiphonSearch" = "Search regions"
++"psiphonAuto" = "Automatic (best)"
++"psiphonNoMatch" = "No matching region."
++"psiphonTest" = "Test"
++"psiphonTesting" = "Testing"
++"psiphonQueued" = "Queued"
++"psiphonFailed" = "Failed"
++"psiphonAddSelected" = "Add selected"
++"psiphonAddedTag" = "Added"
++"psiphonRemoveConfirm" = "Remove this region?"
++"psiphonAdded" = "SOCKS outbounds added. Click Save on the Xray page to apply them."
++"psiphonMissing" = "Some added regions have no outbound in the Xray config."
++"psiphonAddOutbound" = "Add SOCKS Outbound"
++"psiphonLogs" = "Logs"
++"psiphonStatusActive" = "Connected"
++"psiphonStatusConnecting" = "Connecting"
++"psiphonStatusStopped" = "Stopped"
+ "addOutbound" = "Tambahkan Keluar"
+ "addReverse" = "Tambahkan Revers"
+ "editOutbound" = "Edit Keluar"
+diff --git a/web/translation/translate.ja_JP.toml b/web/translation/translate.ja_JP.toml
+index c406dae..53653e1 100644
+--- a/web/translation/translate.ja_JP.toml
++++ b/web/translation/translate.ja_JP.toml
+@@ -756,6 +756,8 @@
+ "warpRoutingDesc" = "注意：これらのオプションを使用する前に、パネルのGitHubの手順に従って、サーバーにsocks5プロキシモードでWARPをインストールしてください。WARPはCloudflareサーバー経由でトラフィックをウェブサイトにルーティングします。"
+ "nordRouting" = "NordVPN ルーティング"
+ "nordRoutingDesc" = "これらのオプションはNordVPN経由で特定の宛先にトラフィックをルーティングします。"
++"psiphonRouting" = "Psiphon Routing"
++"psiphonRoutingDesc" = "These options will route traffic based on a specific destination via Psiphon."
+ "Template" = "高度なXray設定テンプレート"
+ "TemplateDesc" = "最終的なXray設定ファイルはこのテンプレートに基づいて生成されます"
+ "FreedomStrategy" = "Freedom プロトコル戦略"
+@@ -819,6 +821,39 @@
+ "warpSocksReinstall" = "Reinstall"
+ "warpSocksUninstall" = "Uninstall"
+ "warpSocksAdded" = "SOCKS outbound added — Xray now routes through the local WARP proxy."
++"psiphonTitle" = "Add Psiphon"
++"psiphonHint" = "Psiphon is a free third-party network. Pick the countries traffic should leave from; Psiphon chooses the server. Speed and availability are not guaranteed, and only TCP traffic is carried."
++"psiphonSetupFirst" = "First install the Psiphon tunnel core with your own config. PropagationChannelId and SponsorId are issued by Psiphon Inc."
++"psiphonLegacy" = "An older single-region Psiphon install was found. Installing upgrades it; its old psiphon outbound is replaced by one outbound per region."
++"psiphonConfig" = "Psiphon config (JSON)"
++"psiphonConfigHint" = "Paste the JSON config provided by Psiphon. The panel sets the local SOCKS ports and disables the local HTTP proxy itself."
++"psiphonConfigKeep" = "Leave empty to keep the saved config."
++"psiphonInstall" = "Install"
++"psiphonReinstall" = "Reinstall"
++"psiphonUninstall" = "Uninstall"
++"psiphonSettings" = "Settings"
++"psiphonTestFrom" = "Test from"
++"psiphonMainServer" = "Main server"
++"psiphonTestFromHelp" = "The server that runs the Psiphon connection for the test."
++"psiphonRegions" = "Regions"
++"psiphonTestAll" = "Test all"
++"psiphonSearch" = "Search regions"
++"psiphonAuto" = "Automatic (best)"
++"psiphonNoMatch" = "No matching region."
++"psiphonTest" = "Test"
++"psiphonTesting" = "Testing"
++"psiphonQueued" = "Queued"
++"psiphonFailed" = "Failed"
++"psiphonAddSelected" = "Add selected"
++"psiphonAddedTag" = "Added"
++"psiphonRemoveConfirm" = "Remove this region?"
++"psiphonAdded" = "SOCKS outbounds added. Click Save on the Xray page to apply them."
++"psiphonMissing" = "Some added regions have no outbound in the Xray config."
++"psiphonAddOutbound" = "Add SOCKS Outbound"
++"psiphonLogs" = "Logs"
++"psiphonStatusActive" = "Connected"
++"psiphonStatusConnecting" = "Connecting"
++"psiphonStatusStopped" = "Stopped"
+ "addOutbound" = "アウトバウンド追加"
+ "addReverse" = "リバース追加"
+ "editOutbound" = "アウトバウンド編集"
+diff --git a/web/translation/translate.pt_BR.toml b/web/translation/translate.pt_BR.toml
+index 3e96d65..ac87daa 100644
+--- a/web/translation/translate.pt_BR.toml
++++ b/web/translation/translate.pt_BR.toml
+@@ -756,6 +756,8 @@
+ "warpRoutingDesc" = "Essas opções roteam o tráfego para um destino específico via WARP."
+ "nordRouting" = "Roteamento NordVPN"
+ "nordRoutingDesc" = "Essas opções roteiam o tráfego para um destino específico via NordVPN."
++"psiphonRouting" = "Psiphon Routing"
++"psiphonRoutingDesc" = "These options will route traffic based on a specific destination via Psiphon."
+ "Template" = "Modelo de Configuração Avançada do Xray"
+ "TemplateDesc" = "O arquivo final de configuração do Xray será gerado com base neste modelo."
+ "FreedomStrategy" = "Estratégia do Protocolo Freedom"
+@@ -819,6 +821,39 @@
+ "warpSocksReinstall" = "Reinstall"
+ "warpSocksUninstall" = "Uninstall"
+ "warpSocksAdded" = "SOCKS outbound added — Xray now routes through the local WARP proxy."
++"psiphonTitle" = "Add Psiphon"
++"psiphonHint" = "Psiphon is a free third-party network. Pick the countries traffic should leave from; Psiphon chooses the server. Speed and availability are not guaranteed, and only TCP traffic is carried."
++"psiphonSetupFirst" = "First install the Psiphon tunnel core with your own config. PropagationChannelId and SponsorId are issued by Psiphon Inc."
++"psiphonLegacy" = "An older single-region Psiphon install was found. Installing upgrades it; its old psiphon outbound is replaced by one outbound per region."
++"psiphonConfig" = "Psiphon config (JSON)"
++"psiphonConfigHint" = "Paste the JSON config provided by Psiphon. The panel sets the local SOCKS ports and disables the local HTTP proxy itself."
++"psiphonConfigKeep" = "Leave empty to keep the saved config."
++"psiphonInstall" = "Install"
++"psiphonReinstall" = "Reinstall"
++"psiphonUninstall" = "Uninstall"
++"psiphonSettings" = "Settings"
++"psiphonTestFrom" = "Test from"
++"psiphonMainServer" = "Main server"
++"psiphonTestFromHelp" = "The server that runs the Psiphon connection for the test."
++"psiphonRegions" = "Regions"
++"psiphonTestAll" = "Test all"
++"psiphonSearch" = "Search regions"
++"psiphonAuto" = "Automatic (best)"
++"psiphonNoMatch" = "No matching region."
++"psiphonTest" = "Test"
++"psiphonTesting" = "Testing"
++"psiphonQueued" = "Queued"
++"psiphonFailed" = "Failed"
++"psiphonAddSelected" = "Add selected"
++"psiphonAddedTag" = "Added"
++"psiphonRemoveConfirm" = "Remove this region?"
++"psiphonAdded" = "SOCKS outbounds added. Click Save on the Xray page to apply them."
++"psiphonMissing" = "Some added regions have no outbound in the Xray config."
++"psiphonAddOutbound" = "Add SOCKS Outbound"
++"psiphonLogs" = "Logs"
++"psiphonStatusActive" = "Connected"
++"psiphonStatusConnecting" = "Connecting"
++"psiphonStatusStopped" = "Stopped"
+ "addOutbound" = "Adicionar Saída"
+ "addReverse" = "Adicionar Reverso"
+ "editOutbound" = "Editar Saída"
+diff --git a/web/translation/translate.ru_RU.toml b/web/translation/translate.ru_RU.toml
+index 3a241e1..d364958 100644
+--- a/web/translation/translate.ru_RU.toml
++++ b/web/translation/translate.ru_RU.toml
+@@ -757,6 +757,8 @@
+ "warpRoutingDesc" = " Эти опции будут направлять трафик в зависимости от конкретного пункта назначения через WARP."
+ "nordRouting" = "Маршрутизация NordVPN"
+ "nordRoutingDesc" = "Эти опции будут направлять трафик в зависимости от конкретного пункта назначения через NordVPN."
++"psiphonRouting" = "Psiphon Routing"
++"psiphonRoutingDesc" = "These options will route traffic based on a specific destination via Psiphon."
+ "Template" = "Шаблон конфигурации Xray"
+ "TemplateDesc" = "На основе шаблона создаётся конфигурационный файл Xray."
+ "FreedomStrategy" = "Настройка стратегии протокола Freedom"
+@@ -820,6 +822,39 @@
+ "warpSocksReinstall" = "Reinstall"
+ "warpSocksUninstall" = "Uninstall"
+ "warpSocksAdded" = "SOCKS outbound added — Xray now routes through the local WARP proxy."
++"psiphonTitle" = "Add Psiphon"
++"psiphonHint" = "Psiphon is a free third-party network. Pick the countries traffic should leave from; Psiphon chooses the server. Speed and availability are not guaranteed, and only TCP traffic is carried."
++"psiphonSetupFirst" = "First install the Psiphon tunnel core with your own config. PropagationChannelId and SponsorId are issued by Psiphon Inc."
++"psiphonLegacy" = "An older single-region Psiphon install was found. Installing upgrades it; its old psiphon outbound is replaced by one outbound per region."
++"psiphonConfig" = "Psiphon config (JSON)"
++"psiphonConfigHint" = "Paste the JSON config provided by Psiphon. The panel sets the local SOCKS ports and disables the local HTTP proxy itself."
++"psiphonConfigKeep" = "Leave empty to keep the saved config."
++"psiphonInstall" = "Install"
++"psiphonReinstall" = "Reinstall"
++"psiphonUninstall" = "Uninstall"
++"psiphonSettings" = "Settings"
++"psiphonTestFrom" = "Test from"
++"psiphonMainServer" = "Main server"
++"psiphonTestFromHelp" = "The server that runs the Psiphon connection for the test."
++"psiphonRegions" = "Regions"
++"psiphonTestAll" = "Test all"
++"psiphonSearch" = "Search regions"
++"psiphonAuto" = "Automatic (best)"
++"psiphonNoMatch" = "No matching region."
++"psiphonTest" = "Test"
++"psiphonTesting" = "Testing"
++"psiphonQueued" = "Queued"
++"psiphonFailed" = "Failed"
++"psiphonAddSelected" = "Add selected"
++"psiphonAddedTag" = "Added"
++"psiphonRemoveConfirm" = "Remove this region?"
++"psiphonAdded" = "SOCKS outbounds added. Click Save on the Xray page to apply them."
++"psiphonMissing" = "Some added regions have no outbound in the Xray config."
++"psiphonAddOutbound" = "Add SOCKS Outbound"
++"psiphonLogs" = "Logs"
++"psiphonStatusActive" = "Connected"
++"psiphonStatusConnecting" = "Connecting"
++"psiphonStatusStopped" = "Stopped"
+ "addOutbound" = "Создать исходящее подключение"
+ "addReverse" = "Создать реверс-прокси"
+ "editOutbound" = "Изменить исходящее подключение"
+diff --git a/web/translation/translate.tr_TR.toml b/web/translation/translate.tr_TR.toml
+index 386a271..96c24aa 100644
+--- a/web/translation/translate.tr_TR.toml
++++ b/web/translation/translate.tr_TR.toml
+@@ -756,6 +756,8 @@
+ "warpRoutingDesc" = "Bu seçenekler belirli bir varış yerine WARP üzerinden trafiği yönlendirir."
+ "nordRouting" = "NordVPN Yönlendirme"
+ "nordRoutingDesc" = "Bu seçenekler belirli bir varış yerine NordVPN üzerinden trafiği yönlendirir."
++"psiphonRouting" = "Psiphon Routing"
++"psiphonRoutingDesc" = "These options will route traffic based on a specific destination via Psiphon."
+ "Template" = "Gelişmiş Xray Yapılandırma Şablonu"
+ "TemplateDesc" = "Nihai Xray yapılandırma dosyası bu şablona göre oluşturulacaktır."
+ "FreedomStrategy" = "Freedom Protokol Stratejisi"
+@@ -819,6 +821,39 @@
+ "warpSocksReinstall" = "Reinstall"
+ "warpSocksUninstall" = "Uninstall"
+ "warpSocksAdded" = "SOCKS outbound added — Xray now routes through the local WARP proxy."
++"psiphonTitle" = "Add Psiphon"
++"psiphonHint" = "Psiphon is a free third-party network. Pick the countries traffic should leave from; Psiphon chooses the server. Speed and availability are not guaranteed, and only TCP traffic is carried."
++"psiphonSetupFirst" = "First install the Psiphon tunnel core with your own config. PropagationChannelId and SponsorId are issued by Psiphon Inc."
++"psiphonLegacy" = "An older single-region Psiphon install was found. Installing upgrades it; its old psiphon outbound is replaced by one outbound per region."
++"psiphonConfig" = "Psiphon config (JSON)"
++"psiphonConfigHint" = "Paste the JSON config provided by Psiphon. The panel sets the local SOCKS ports and disables the local HTTP proxy itself."
++"psiphonConfigKeep" = "Leave empty to keep the saved config."
++"psiphonInstall" = "Install"
++"psiphonReinstall" = "Reinstall"
++"psiphonUninstall" = "Uninstall"
++"psiphonSettings" = "Settings"
++"psiphonTestFrom" = "Test from"
++"psiphonMainServer" = "Main server"
++"psiphonTestFromHelp" = "The server that runs the Psiphon connection for the test."
++"psiphonRegions" = "Regions"
++"psiphonTestAll" = "Test all"
++"psiphonSearch" = "Search regions"
++"psiphonAuto" = "Automatic (best)"
++"psiphonNoMatch" = "No matching region."
++"psiphonTest" = "Test"
++"psiphonTesting" = "Testing"
++"psiphonQueued" = "Queued"
++"psiphonFailed" = "Failed"
++"psiphonAddSelected" = "Add selected"
++"psiphonAddedTag" = "Added"
++"psiphonRemoveConfirm" = "Remove this region?"
++"psiphonAdded" = "SOCKS outbounds added. Click Save on the Xray page to apply them."
++"psiphonMissing" = "Some added regions have no outbound in the Xray config."
++"psiphonAddOutbound" = "Add SOCKS Outbound"
++"psiphonLogs" = "Logs"
++"psiphonStatusActive" = "Connected"
++"psiphonStatusConnecting" = "Connecting"
++"psiphonStatusStopped" = "Stopped"
+ "addOutbound" = "Giden Ekle"
+ "addReverse" = "Ters Ekle"
+ "editOutbound" = "Gideni Düzenle"
+diff --git a/web/translation/translate.uk_UA.toml b/web/translation/translate.uk_UA.toml
+index a362063..5a291eb 100644
+--- a/web/translation/translate.uk_UA.toml
++++ b/web/translation/translate.uk_UA.toml
+@@ -756,6 +756,8 @@
+ "warpRoutingDesc" = "Ці параметри маршрутизуватимуть трафік на основі певного пункту призначення через WARP."
+ "nordRouting" = "Маршрутизація NordVPN"
+ "nordRoutingDesc" = "Ці параметри маршрутизуватимуть трафік на основі певного пункту призначення через NordVPN."
++"psiphonRouting" = "Psiphon Routing"
++"psiphonRoutingDesc" = "These options will route traffic based on a specific destination via Psiphon."
+ "Template" = "Шаблон розширеної конфігурації Xray"
+ "TemplateDesc" = "Остаточний конфігураційний файл Xray буде створено на основі цього шаблону."
+ "FreedomStrategy" = "Стратегія протоколу свободи"
+@@ -819,6 +821,39 @@
+ "warpSocksReinstall" = "Reinstall"
+ "warpSocksUninstall" = "Uninstall"
+ "warpSocksAdded" = "SOCKS outbound added — Xray now routes through the local WARP proxy."
++"psiphonTitle" = "Add Psiphon"
++"psiphonHint" = "Psiphon is a free third-party network. Pick the countries traffic should leave from; Psiphon chooses the server. Speed and availability are not guaranteed, and only TCP traffic is carried."
++"psiphonSetupFirst" = "First install the Psiphon tunnel core with your own config. PropagationChannelId and SponsorId are issued by Psiphon Inc."
++"psiphonLegacy" = "An older single-region Psiphon install was found. Installing upgrades it; its old psiphon outbound is replaced by one outbound per region."
++"psiphonConfig" = "Psiphon config (JSON)"
++"psiphonConfigHint" = "Paste the JSON config provided by Psiphon. The panel sets the local SOCKS ports and disables the local HTTP proxy itself."
++"psiphonConfigKeep" = "Leave empty to keep the saved config."
++"psiphonInstall" = "Install"
++"psiphonReinstall" = "Reinstall"
++"psiphonUninstall" = "Uninstall"
++"psiphonSettings" = "Settings"
++"psiphonTestFrom" = "Test from"
++"psiphonMainServer" = "Main server"
++"psiphonTestFromHelp" = "The server that runs the Psiphon connection for the test."
++"psiphonRegions" = "Regions"
++"psiphonTestAll" = "Test all"
++"psiphonSearch" = "Search regions"
++"psiphonAuto" = "Automatic (best)"
++"psiphonNoMatch" = "No matching region."
++"psiphonTest" = "Test"
++"psiphonTesting" = "Testing"
++"psiphonQueued" = "Queued"
++"psiphonFailed" = "Failed"
++"psiphonAddSelected" = "Add selected"
++"psiphonAddedTag" = "Added"
++"psiphonRemoveConfirm" = "Remove this region?"
++"psiphonAdded" = "SOCKS outbounds added. Click Save on the Xray page to apply them."
++"psiphonMissing" = "Some added regions have no outbound in the Xray config."
++"psiphonAddOutbound" = "Add SOCKS Outbound"
++"psiphonLogs" = "Logs"
++"psiphonStatusActive" = "Connected"
++"psiphonStatusConnecting" = "Connecting"
++"psiphonStatusStopped" = "Stopped"
+ "addOutbound" = "Додати вихідний"
+ "addReverse" = "Додати реверс"
+ "editOutbound" = "Редагувати вихідні"
+diff --git a/web/translation/translate.vi_VN.toml b/web/translation/translate.vi_VN.toml
+index b284ef1..6f9bd59 100644
+--- a/web/translation/translate.vi_VN.toml
++++ b/web/translation/translate.vi_VN.toml
+@@ -757,6 +757,8 @@
+ "warpRoutingDesc" = "Cảnh báo: Trước khi sử dụng những tùy chọn này, hãy cài đặt WARP ở chế độ proxy socks5 trên máy chủ của bạn bằng cách làm theo các bước trên GitHub của bảng điều khiển. WARP sẽ định tuyến lưu lượng đến các trang web qua máy chủ Cloudflare."
+ "nordRouting" = "Định tuyến NordVPN"
+ "nordRoutingDesc" = "Các tùy chọn này sẽ định tuyến lưu lượng dựa trên đích cụ thể qua NordVPN."
++"psiphonRouting" = "Psiphon Routing"
++"psiphonRoutingDesc" = "These options will route traffic based on a specific destination via Psiphon."
+ "Template" = "Mẫu Cấu hình Xray"
+ "TemplateDesc" = "Tạo tệp cấu hình Xray cuối cùng dựa trên mẫu này."
+ "FreedomStrategy" = "Cấu hình Chiến lược cho Giao thức Freedom"
+@@ -820,6 +822,39 @@
+ "warpSocksReinstall" = "Reinstall"
+ "warpSocksUninstall" = "Uninstall"
+ "warpSocksAdded" = "SOCKS outbound added — Xray now routes through the local WARP proxy."
++"psiphonTitle" = "Add Psiphon"
++"psiphonHint" = "Psiphon is a free third-party network. Pick the countries traffic should leave from; Psiphon chooses the server. Speed and availability are not guaranteed, and only TCP traffic is carried."
++"psiphonSetupFirst" = "First install the Psiphon tunnel core with your own config. PropagationChannelId and SponsorId are issued by Psiphon Inc."
++"psiphonLegacy" = "An older single-region Psiphon install was found. Installing upgrades it; its old psiphon outbound is replaced by one outbound per region."
++"psiphonConfig" = "Psiphon config (JSON)"
++"psiphonConfigHint" = "Paste the JSON config provided by Psiphon. The panel sets the local SOCKS ports and disables the local HTTP proxy itself."
++"psiphonConfigKeep" = "Leave empty to keep the saved config."
++"psiphonInstall" = "Install"
++"psiphonReinstall" = "Reinstall"
++"psiphonUninstall" = "Uninstall"
++"psiphonSettings" = "Settings"
++"psiphonTestFrom" = "Test from"
++"psiphonMainServer" = "Main server"
++"psiphonTestFromHelp" = "The server that runs the Psiphon connection for the test."
++"psiphonRegions" = "Regions"
++"psiphonTestAll" = "Test all"
++"psiphonSearch" = "Search regions"
++"psiphonAuto" = "Automatic (best)"
++"psiphonNoMatch" = "No matching region."
++"psiphonTest" = "Test"
++"psiphonTesting" = "Testing"
++"psiphonQueued" = "Queued"
++"psiphonFailed" = "Failed"
++"psiphonAddSelected" = "Add selected"
++"psiphonAddedTag" = "Added"
++"psiphonRemoveConfirm" = "Remove this region?"
++"psiphonAdded" = "SOCKS outbounds added. Click Save on the Xray page to apply them."
++"psiphonMissing" = "Some added regions have no outbound in the Xray config."
++"psiphonAddOutbound" = "Add SOCKS Outbound"
++"psiphonLogs" = "Logs"
++"psiphonStatusActive" = "Connected"
++"psiphonStatusConnecting" = "Connecting"
++"psiphonStatusStopped" = "Stopped"
+ "addOutbound" = "Thêm thư đi"
+ "addReverse" = "Thêm đảo ngược"
+ "editOutbound" = "Chỉnh sửa gửi đi"
+diff --git a/web/translation/translate.zh_CN.toml b/web/translation/translate.zh_CN.toml
+index 78f659d..a59f65e 100644
+--- a/web/translation/translate.zh_CN.toml
++++ b/web/translation/translate.zh_CN.toml
+@@ -757,6 +757,8 @@
+ "warpRoutingDesc" = "注意：在使用这些选项之前，请按照面板 GitHub 上的步骤在你的服务器上以 socks5 代理模式安装 WARP。WARP 将通过 Cloudflare 服务器将流量路由到网站。"
+ "nordRouting" = "NordVPN 路由"
+ "nordRoutingDesc" = "这些选项将根据特定目的地通过 NordVPN 路由流量。"
++"psiphonRouting" = "Psiphon Routing"
++"psiphonRoutingDesc" = "These options will route traffic based on a specific destination via Psiphon."
+ "Template" = "高级 Xray 配置模板"
+ "TemplateDesc" = "最终的 Xray 配置文件将基于此模板生成"
+ "FreedomStrategy" = "Freedom 协议策略"
+@@ -820,6 +822,39 @@
+ "warpSocksReinstall" = "Reinstall"
+ "warpSocksUninstall" = "Uninstall"
+ "warpSocksAdded" = "SOCKS outbound added — Xray now routes through the local WARP proxy."
++"psiphonTitle" = "Add Psiphon"
++"psiphonHint" = "Psiphon is a free third-party network. Pick the countries traffic should leave from; Psiphon chooses the server. Speed and availability are not guaranteed, and only TCP traffic is carried."
++"psiphonSetupFirst" = "First install the Psiphon tunnel core with your own config. PropagationChannelId and SponsorId are issued by Psiphon Inc."
++"psiphonLegacy" = "An older single-region Psiphon install was found. Installing upgrades it; its old psiphon outbound is replaced by one outbound per region."
++"psiphonConfig" = "Psiphon config (JSON)"
++"psiphonConfigHint" = "Paste the JSON config provided by Psiphon. The panel sets the local SOCKS ports and disables the local HTTP proxy itself."
++"psiphonConfigKeep" = "Leave empty to keep the saved config."
++"psiphonInstall" = "Install"
++"psiphonReinstall" = "Reinstall"
++"psiphonUninstall" = "Uninstall"
++"psiphonSettings" = "Settings"
++"psiphonTestFrom" = "Test from"
++"psiphonMainServer" = "Main server"
++"psiphonTestFromHelp" = "The server that runs the Psiphon connection for the test."
++"psiphonRegions" = "Regions"
++"psiphonTestAll" = "Test all"
++"psiphonSearch" = "Search regions"
++"psiphonAuto" = "Automatic (best)"
++"psiphonNoMatch" = "No matching region."
++"psiphonTest" = "Test"
++"psiphonTesting" = "Testing"
++"psiphonQueued" = "Queued"
++"psiphonFailed" = "Failed"
++"psiphonAddSelected" = "Add selected"
++"psiphonAddedTag" = "Added"
++"psiphonRemoveConfirm" = "Remove this region?"
++"psiphonAdded" = "SOCKS outbounds added. Click Save on the Xray page to apply them."
++"psiphonMissing" = "Some added regions have no outbound in the Xray config."
++"psiphonAddOutbound" = "Add SOCKS Outbound"
++"psiphonLogs" = "Logs"
++"psiphonStatusActive" = "Connected"
++"psiphonStatusConnecting" = "Connecting"
++"psiphonStatusStopped" = "Stopped"
+ "addOutbound" = "添加出站"
+ "addReverse" = "添加反向"
+ "editOutbound" = "编辑出站"
+diff --git a/web/translation/translate.zh_TW.toml b/web/translation/translate.zh_TW.toml
+index bc5905f..635c448 100644
+--- a/web/translation/translate.zh_TW.toml
++++ b/web/translation/translate.zh_TW.toml
+@@ -756,6 +756,8 @@
+ "warpRoutingDesc" = "注意：在使用這些選項之前，請按照面板 GitHub 上的步驟在你的伺服器上以 socks5 代理模式安裝 WARP。WARP 將通過 Cloudflare 伺服器將流量路由到網站。"
+ "nordRouting" = "NordVPN 路由"
+ "nordRoutingDesc" = "這些選項將根據特定目的地通過 NordVPN 路由流量。"
++"psiphonRouting" = "Psiphon Routing"
++"psiphonRoutingDesc" = "These options will route traffic based on a specific destination via Psiphon."
+ "Template" = "高階 Xray 配置模板"
+ "TemplateDesc" = "最終的 Xray 配置檔案將基於此模板生成"
+ "FreedomStrategy" = "Freedom 協議策略"
+@@ -819,6 +821,39 @@
+ "warpSocksReinstall" = "Reinstall"
+ "warpSocksUninstall" = "Uninstall"
+ "warpSocksAdded" = "SOCKS outbound added — Xray now routes through the local WARP proxy."
++"psiphonTitle" = "Add Psiphon"
++"psiphonHint" = "Psiphon is a free third-party network. Pick the countries traffic should leave from; Psiphon chooses the server. Speed and availability are not guaranteed, and only TCP traffic is carried."
++"psiphonSetupFirst" = "First install the Psiphon tunnel core with your own config. PropagationChannelId and SponsorId are issued by Psiphon Inc."
++"psiphonLegacy" = "An older single-region Psiphon install was found. Installing upgrades it; its old psiphon outbound is replaced by one outbound per region."
++"psiphonConfig" = "Psiphon config (JSON)"
++"psiphonConfigHint" = "Paste the JSON config provided by Psiphon. The panel sets the local SOCKS ports and disables the local HTTP proxy itself."
++"psiphonConfigKeep" = "Leave empty to keep the saved config."
++"psiphonInstall" = "Install"
++"psiphonReinstall" = "Reinstall"
++"psiphonUninstall" = "Uninstall"
++"psiphonSettings" = "Settings"
++"psiphonTestFrom" = "Test from"
++"psiphonMainServer" = "Main server"
++"psiphonTestFromHelp" = "The server that runs the Psiphon connection for the test."
++"psiphonRegions" = "Regions"
++"psiphonTestAll" = "Test all"
++"psiphonSearch" = "Search regions"
++"psiphonAuto" = "Automatic (best)"
++"psiphonNoMatch" = "No matching region."
++"psiphonTest" = "Test"
++"psiphonTesting" = "Testing"
++"psiphonQueued" = "Queued"
++"psiphonFailed" = "Failed"
++"psiphonAddSelected" = "Add selected"
++"psiphonAddedTag" = "Added"
++"psiphonRemoveConfirm" = "Remove this region?"
++"psiphonAdded" = "SOCKS outbounds added. Click Save on the Xray page to apply them."
++"psiphonMissing" = "Some added regions have no outbound in the Xray config."
++"psiphonAddOutbound" = "Add SOCKS Outbound"
++"psiphonLogs" = "Logs"
++"psiphonStatusActive" = "Connected"
++"psiphonStatusConnecting" = "Connecting"
++"psiphonStatusStopped" = "Stopped"
+ "addOutbound" = "新增出站"
+ "addReverse" = "新增反向"
+ "editOutbound" = "編輯出站"
